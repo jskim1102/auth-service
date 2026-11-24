@@ -22,11 +22,9 @@ project_services() {
   PORTS=("${BACKEND_PORT}" "${FRONTEND_PORT}")
 }
 
-pre_up()    {
-  # mailhog 만 docker(image-only 예외). postgres 는 공유 클러스터(외부 관리) — 안 띄움.
-  docker compose up -d mailhog
-}
-post_down() { docker compose stop mailhog; }
+# 메일은 .env 의 실제 SMTP 로 보낸다 (MailHog 없음, 2026-11-24). postgres 는 공유 클러스터(외부 관리) — 안 띄움.
+pre_up()    { :; }
+post_down() { :; }
 project_extra() { echo "usage: ./dev.sh up|down"; exit 2; }
 # ── 가변부 끝 ───────────────────────────────────────────────────────────────
 

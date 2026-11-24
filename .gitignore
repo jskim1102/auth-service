@@ -26,5 +26,7 @@ specs/
 plan.md
 
 # --- 대시보드에서 제외 (harness) ---
-/docs/
+/docs/*
+# README 의 실행 화면 캡처는 올린다
+!/docs/screenshot.png
 /.dash-docker.log
