@@ -1,12 +1,31 @@
-import { useState } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
-import { refreshAccess, verifyEmail } from '../api.js'
+import { useEffect, useState } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { login, refreshAccess, verifyEmail } from '../api.js'
 import { getToken, setToken } from '../auth-store.js'
-import { Notice } from '../components.jsx'
+import { Field, Notice } from '../components.jsx'
 import ResendVerification from '../ResendVerification.jsx'
 
 function VerifyToken({ token }) {
   const [state, setState] = useState('ready')
+  const [identifier, setIdentifier] = useState('')
+  const [password, setPassword] = useState('')
+  const [loginError, setLoginError] = useState(null)
+  const navigate = useNavigate()
+
+  // 인증이 끝나면 이미 로그인된 상태라 바로 내 정보 화면으로 간다.
+  useEffect(() => {
+    if (state !== 'verified') return undefined
+    const t = setTimeout(() => navigate('/me'), 1200)
+    return () => clearTimeout(t)
+  }, [state, navigate])
+
+  async function verifyWith(access) {
+    const res = await verifyEmail(token, access)
+    if (res.status === 204) setState('verified')
+    else if (res.status === 401) setState('login')
+    else if (res.status === 400) setState('invalid')
+    else setState('failed')
+  }
 
   async function onVerify() {
     setState('pending')
@@ -22,18 +41,49 @@ function VerifyToken({ token }) {
         }
         setToken(access)
       }
-      const res = await verifyEmail(token, access)
-      if (res.status === 204) setState('verified')
-      else if (res.status === 401) setState('login')
-      else if (res.status === 400) setState('invalid')
-      else setState('failed')
+      await verifyWith(access)
     } catch {
       setState(access ? 'offline' : 'login')
     }
   }
 
-  if (state === 'verified') return <Notice status="ok">이메일 인증이 완료됐어요.</Notice>
-  if (state === 'login') return <Notice status="error">로그인한 뒤 메일의 링크를 다시 누르세요.</Notice>
+  // 로그인이 안 돼 있으면 이 화면에서 바로 로그인하고, 이어서 인증까지 끝낸다 (본인 확인 = 비밀번호).
+  async function onLogin(e) {
+    e.preventDefault()
+    setLoginError(null)
+    setState('logging-in')
+    try {
+      const res = await login(identifier, password)
+      if (!res.ok) {
+        setLoginError('로그인 실패 — 아이디 또는 비밀번호를 확인하세요.')
+        setState('login')
+        return
+      }
+      const data = await res.json()
+      if (data.access_token) setToken(data.access_token)
+      await verifyWith(data.access_token)
+    } catch {
+      setLoginError('서버에 연결할 수 없습니다.')
+      setState('login')
+    }
+  }
+
+  if (state === 'verified') return <Notice status="ok">이메일 인증이 완료됐어요. 잠시 뒤 내 정보 화면으로 이동해요.</Notice>
+  if (state === 'login' || state === 'logging-in') {
+    return (
+      <>
+        <Notice status="info">가입한 계정으로 로그인하면 바로 인증이 끝나요.</Notice>
+        <form onSubmit={onLogin}>
+          <Field label="아이디" value={identifier} onChange={setIdentifier} autoComplete="username" />
+          <Field label="비밀번호" type="password" value={password} onChange={setPassword} autoComplete="current-password" />
+          <button className="btn-primary" type="submit" disabled={state === 'logging-in'}>
+            {state === 'logging-in' ? '인증 중…' : '로그인하고 인증하기'}
+          </button>
+        </form>
+        {loginError && <Notice status="error">{loginError}</Notice>}
+      </>
+    )
+  }
   if (state === 'invalid') {
     return (
       <>
