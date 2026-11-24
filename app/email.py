@@ -6,10 +6,13 @@ providers like Gmail. Defaults (no user/pass, STARTTLS off) = MailHog (no auth,
 plaintext), so the demo stack is unchanged. The reset email carries the raw
 token; only its hash is stored (see auth_reset). Tests mock the send.
 """
+import logging
 import os
 from email.message import EmailMessage
 
 import aiosmtplib
+
+logger = logging.getLogger(__name__)
 
 
 def _truthy(value: str | None) -> bool:
@@ -48,6 +51,20 @@ async def _deliver(message: EmailMessage) -> None:
         kwargs["username"] = user
         kwargs["password"] = password
     await aiosmtplib.send(message, **kwargs)
+
+
+async def send_verification_email(to_email: str, token: str) -> None:
+    try:
+        message = EmailMessage()
+        message["From"] = os.environ["SMTP_FROM"]
+        message["To"] = to_email
+        message["Subject"] = "Verify your email address"
+        url = f"{os.environ['APP_BASE_URL'].rstrip('/')}/verify-email?token={token}"
+        message.set_content(f"Verify your email address using this link:\n\n{url}")
+        await _deliver(message)
+    except Exception as exc:
+        # SMTP diagnostics may contain the recipient or message body (including the token).
+        logger.warning("Verification email delivery failed (%s)", type(exc).__name__)
 
 
 async def send_username_email(to_email: str, username: str) -> None:

@@ -100,6 +100,19 @@ async def test_reset_by_username_sends_and_hints(client, factory, existing_user,
     assert len(sent) == 1 and sent[0][0] == existing_user["email"]
 
 
+async def test_email_reset_uses_only_email_owner(client, factory, existing_user, sent):
+    email = existing_user["email"]
+    async with factory.begin() as s:
+        owner_id = await s.scalar(select(User.id).where(User.email == email))
+        s.add(User(username=email, email="legacy@example.com"))
+
+    response = await client.post("/auth/password/reset-request", json={"identifier": email})
+    assert response.status_code == 202
+    assert [address for address, _ in sent] == [email]
+    async with factory() as s:
+        assert (await s.scalars(select(PasswordReset.user_id))).one() == owner_id
+
+
 @pytest.mark.asyncio
 async def test_mask_email_format():
     # Rule: first char + one '*' per remaining local char, full domain. The local

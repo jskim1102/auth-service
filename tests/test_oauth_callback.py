@@ -12,10 +12,12 @@ false → no provision/link → error.
 """
 import asyncio
 import hashlib
+import secrets
 import urllib.parse as up
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from http.cookies import SimpleCookie
 
 import httpx
 import pytest
@@ -23,15 +25,17 @@ import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.oauth.providers as providers
 from app.db import get_session, make_engine
 from app.models import AuthIdentity, OAuthCode, OAuthState, RefreshToken, User
-from app.routes.oauth import router
+from app.routes.oauth import BROWSER_COOKIE, _consume_state, router
 from tests.test_migration import _async_test_url
 
 WHITELISTED = "http://localhost:5176/auth/callback"
+BROWSER_NONCE = secrets.token_urlsafe(32)
 
 
 def _hash(raw: str) -> str:
@@ -132,11 +136,12 @@ async def client(factory):
         yield ac
 
 
-async def _seed_state(factory, provider="google", *, ttl=600, used=False):
+async def _seed_state(factory, provider="google", *, ttl=600, used=False, browser_nonce=BROWSER_NONCE):
     raw_state = uuid.uuid4().hex + uuid.uuid4().hex
     async with factory() as s:
         s.add(OAuthState(
             state_hash=_hash(raw_state),
+            browser_hash=_hash(browser_nonce) if browser_nonce else None,
             code_verifier="verifier-xyz",
             provider=provider,
             expires_at=datetime.now(timezone.utc) + timedelta(seconds=ttl),
@@ -146,15 +151,59 @@ async def _seed_state(factory, provider="google", *, ttl=600, used=False):
     return raw_state
 
 
-async def _cb(client, provider, raw_state, *, code="prov-code"):
+async def _cb(client, provider, raw_state, *, code="prov-code", browser_nonce=BROWSER_NONCE):
     # Drive the callback the REAL way providers do: ONLY code + state, no
     # redirect_uri (a required redirect_uri param was the #21 bug — 422 on real
     # provider callbacks).
     return await client.get(
         f"/auth/oauth/{provider}/callback",
         params={"state": raw_state, "code": code},
+        headers={"Cookie": f"{BROWSER_COOKIE}={browser_nonce}"} if browser_nonce else {},
         follow_redirects=False,
     )
+
+
+def _assert_only_browser_cookie_deleted(response):
+    header, = response.headers.get_list("set-cookie")
+    cookies = SimpleCookie(header)
+    assert set(cookies) == {BROWSER_COOKIE}
+    cookie = cookies[BROWSER_COOKIE]
+    assert cookie.value == "" and cookie["max-age"] == "0" and cookie["path"] == "/auth/oauth"
+
+
+@pytest.mark.parametrize(("stored", "sent"), [
+    (BROWSER_NONCE, None), (BROWSER_NONCE, secrets.token_urlsafe(32)), (None, BROWSER_NONCE),
+])
+async def test_callback_requires_matching_browser_without_consuming_state(client, factory, stored, sent):
+    state = await _seed_state(factory, browser_nonce=stored)
+    response = await _cb(client, "google", state, browser_nonce=sent)
+    assert response.status_code == 400
+    async with factory() as s:
+        assert (await s.scalars(select(OAuthState.used))).one() is False
+        assert (await s.scalars(select(OAuthCode))).all() == []
+
+
+@pytest.mark.parametrize(("sqlstate", "failures"), [("40P01", 1), ("40001", 2)])
+async def test_state_consume_retries_once(factory, monkeypatch, sqlstate, failures):
+    state = await _seed_state(factory)
+    async with factory() as session:
+        commit = session.commit
+        attempts = 0
+
+        async def commit_with_conflict():
+            nonlocal attempts
+            attempts += 1
+            if attempts <= failures:
+                conflict = Exception("transaction conflict")
+                conflict.sqlstate = sqlstate
+                raise DBAPIError(None, None, conflict)
+            await commit()
+
+        monkeypatch.setattr(session, "commit", commit_with_conflict)
+        verifier = await _consume_state(session, _hash(state), "google", _hash(BROWSER_NONCE))
+        assert attempts == 2
+        assert verifier == ("verifier-xyz" if failures == 1 else None)
+        assert (await session.scalars(select(OAuthState.used))).one() == (failures == 1)
 
 
 @pytest.mark.asyncio
@@ -171,7 +220,7 @@ async def test_callback_auto_provisions_and_redirects_with_one_time_code(client,
     assert "access_token" not in location and "refresh_token" not in location
     # #28 P1: callback mints ONLY the one-time code — it does NOT set a refresh
     # cookie and does NOT issue a refresh (exchange is the sole token/cookie issuer).
-    assert "set-cookie" not in {k.lower() for k in resp.headers}
+    _assert_only_browser_cookie_deleted(resp)
     # User auto-provisioned with null username/password + linked identity.
     async with factory() as s:
         user = (await s.execute(select(User).where(User.email == "sns@e.com"))).scalar_one()
@@ -179,6 +228,7 @@ async def test_callback_auto_provisions_and_redirects_with_one_time_code(client,
         code_row = (await s.execute(select(OAuthCode).where(OAuthCode.code_hash == _hash(one_time)))).scalar_one()
         refreshes = (await s.execute(select(RefreshToken).where(RefreshToken.user_id == user.id))).scalars().all()
     assert user.username is None and user.password_hash is None
+    assert user.email_verified_at is not None
     assert ident.provider == "google" and ident.provider_uid == "ext-123"
     assert code_row.used is False and code_row.user_id == user.id
     assert refreshes == []  # no orphan refresh issued at callback (only exchange issues)
@@ -217,8 +267,7 @@ async def test_callback_naver_profile_backfills_returning_id_only_user(
     client, factory, _mock_provider
 ):
     # A Naver account may first be provisioned without optional profile fields.
-    # If verified email becomes available on a later consent, the existing user
-    # must regain the same human-facing id instead of remaining "user-<number>".
+    # Later consent provides a username hint and an identity contact address.
     async with factory() as s:
         user = User(email=None, username=None, password_hash=None)
         s.add(user)
@@ -257,8 +306,9 @@ async def test_callback_naver_profile_backfills_returning_id_only_user(
             )
         ).scalar_one()
     assert user is not None
-    assert user.email == "naver-user@naver.com"
+    assert user.email is None and user.email_verified_at is None
     assert user.username == "naver-user"
+    assert identity.user_id == user_id
     assert identity.email == "naver-user@naver.com"
 
 
@@ -280,6 +330,18 @@ async def test_callback_naver_nickname_avoids_numeric_only_display(
         user = (await s.execute(select(User))).scalar_one()
     assert user.email is None
     assert user.username == "네이버 별명"
+
+
+@pytest.mark.parametrize(("nickname", "uid"), [("sample@example.com", "n-label"), ("taken", "n@uid")])
+async def test_callback_skips_username_candidates_containing_at(client, factory, _mock_provider, nickname, uid):
+    async with factory.begin() as s:
+        s.add(User(username="taken"))
+    _mock_provider["userinfo"] = {"resultcode": "00", "response": {"id": uid, "nickname": nickname}}
+    state = await _seed_state(factory, "naver")
+    assert (await _cb(client, "naver", state)).status_code == 302
+    async with factory() as s:
+        user_id = (await s.scalars(select(AuthIdentity.user_id))).one()
+        assert (await s.get(User, user_id)).username is None
 
 
 @pytest.mark.asyncio
@@ -313,18 +375,28 @@ async def test_callback_unverified_email_id_only_no_email_link(client, factory, 
 
 
 @pytest.mark.asyncio
-async def test_callback_unverified_email_does_not_hijack_existing_account(client, factory, _mock_provider):
+@pytest.mark.parametrize(("provider", "profile"), [
+    ("google", {"sub": "contact-id", "email": "unv@e.com", "email_verified": False}),
+    ("naver", {"resultcode": "00", "response": {"id": "contact-id", "email": "unv@e.com"}}),
+])
+async def test_callback_unverified_email_does_not_hijack_existing_account(
+    client, factory, _mock_provider, provider, profile
+):
     # #26 security: an unverified email matching an existing user must NOT link to it.
     async with factory() as s:
         victim = User(email="unv@e.com", username="victim", password_hash="x")
         s.add(victim); await s.flush(); victim_id = victim.id
         await s.commit()
-    _mock_provider["userinfo"] = {"sub": "ext-attacker", "email": "unv@e.com", "email_verified": False}
-    raw_state = await _seed_state(factory, "google")
-    resp = await _cb(client, "google", raw_state)
+    _mock_provider["userinfo"] = profile
+    raw_state = await _seed_state(factory, provider)
+    resp = await _cb(client, provider, raw_state)
     assert resp.status_code == 302
     async with factory() as s:
-        ident = (await s.execute(select(AuthIdentity).where(AuthIdentity.provider_uid == "ext-attacker"))).scalar_one()
+        ident = (await s.scalars(select(AuthIdentity))).one()
+        user = await s.get(User, ident.user_id)
+        assert user.email is None and user.email_verified_at is None
+        assert (await s.scalars(select(OAuthCode.user_id))).one() == user.id
+    assert (ident.provider, ident.provider_uid, ident.email) == (provider, "contact-id", "unv@e.com")
     assert ident.user_id != victim_id  # linked to a NEW id-only user, not the victim
 
 
@@ -365,6 +437,7 @@ async def test_concurrent_callback_consumes_state_exactly_once(factory, _mock_pr
                 r = await ac.get(
                     "/auth/oauth/google/callback",
                     params={"state": raw_state, "code": "c", "redirect_uri": WHITELISTED},
+                    headers={"Cookie": f"{BROWSER_COOKIE}={BROWSER_NONCE}"},
                     follow_redirects=False,
                 )
                 return r.status_code
@@ -375,6 +448,7 @@ async def test_concurrent_callback_consumes_state_exactly_once(factory, _mock_pr
     cnt = Counter(codes)
     assert cnt.get(500, 0) == 0, f"server error under concurrency: {dict(cnt)}"
     assert cnt.get(302, 0) == 1, f"state consumed != once (redirects): {dict(cnt)}"
+    assert cnt[400] == N - 1
     # No duplicate user from a state race.
     async with factory() as s:
         users = (await s.execute(select(User).where(User.email == "sns@e.com"))).scalars().all()
@@ -411,27 +485,80 @@ async def test_callback_no_email_returning_user_reused_by_uid(client, factory, _
         users = (await s.execute(select(User))).scalars().all()
         idents = (await s.execute(select(AuthIdentity).where(AuthIdentity.provider_uid == "ext-return"))).scalars().all()
     assert len(users) == 1 and len(idents) == 1  # reused, not duplicated
+    assert users[0].email is None and users[0].email_verified_at is None
+
+    _mock_provider["userinfo"] = {"sub": "ext-return", "email": "return@example.com", "email_verified": True}
+    state = await _seed_state(factory, "google")
+    assert (await _cb(client, "google", state)).status_code == 302
+    async with factory() as s:
+        user = (await s.scalars(select(User))).one()
+        assert user.id == users[0].id and user.email == "return@example.com"
+        assert user.email_verified_at is not None
 
 
 @pytest.mark.asyncio
-async def test_callback_existing_email_links_new_provider_no_500(client, factory, _mock_provider):
-    # A user already owns this email (e.g. local signup). A verified SNS login with
-    # the SAME email + a NEW provider_uid must LINK to that user, not 500 on the
-    # users.email UNIQUE constraint nor create a duplicate account.
+@pytest.mark.parametrize("source", ["local", "kakao"])
+async def test_callback_existing_email_links_new_provider_no_500(client, factory, _mock_provider, source):
+    verified_at = datetime.now(timezone.utc) if source == "local" else None
     async with factory() as s:
-        u = User(email="sns@e.com", username="local-user", password_hash="x")
-        s.add(u); await s.flush()
+        u = User(email="sns@e.com", username="linked-user", email_verified_at=verified_at,
+                 password_hash="x" if source == "local" else None)
+        s.add(u)
+        await s.flush()
         existing_id = u.id
+        s.add(AuthIdentity(user_id=u.id, provider=source, provider_uid="existing-user"))
         await s.commit()
     _mock_provider["userinfo"] = {"sub": "ext-new", "email": "sns@e.com", "email_verified": True}
     raw_state = await _seed_state(factory, "google")
     resp = await _cb(client, "google", raw_state)
-    assert resp.status_code in (302, 303)
+    assert resp.status_code == 302
+    code = up.parse_qs(up.urlparse(resp.headers["location"]).query)["code"][0]
     async with factory() as s:
         users = (await s.execute(select(User).where(User.email == "sns@e.com"))).scalars().all()
         ident = (await s.execute(select(AuthIdentity).where(AuthIdentity.provider_uid == "ext-new"))).scalar_one()
+        issued_code = (await s.scalars(select(OAuthCode))).one()
     assert len(users) == 1  # no duplicate account
+    assert users[0].email_verified_at == verified_at
+    assert (issued_code.user_id, issued_code.code_hash) == (existing_id, _hash(code))
     assert ident.user_id == existing_id  # linked to the pre-existing user
+
+
+@pytest.mark.asyncio
+async def test_callback_requires_verified_email_to_link_password_account(client, factory, _mock_provider):
+    email = "sample@example.com"
+    async with factory.begin() as s:
+        user = User(email=email, username="sample", password_hash="test-hash")
+        s.add(user)
+        await s.flush()
+        user_id = user.id
+        s.add(AuthIdentity(user_id=user_id, provider="local", provider_uid=email))
+
+    _mock_provider["userinfo"] = {"sub": "google-id", "email": email, "email_verified": True}
+    state = await _seed_state(factory, "google")
+    response = await _cb(client, "google", state)
+    assert response.status_code == 302
+    assert response.headers["location"] == WHITELISTED + "?error=account_exists_unverified"
+    _assert_only_browser_cookie_deleted(response)
+    async with factory() as s:
+        user = (await s.scalars(select(User))).one()
+        assert (user.id, user.email, user.username, user.password_hash) == (user_id, email, "sample", "test-hash")
+        assert user.email_verified_at is None
+        identity = (await s.scalars(select(AuthIdentity))).one()
+        assert (identity.user_id, identity.provider, identity.provider_uid) == (user_id, "local", email)
+        assert (await s.scalars(select(OAuthCode))).all() == []
+        user.email_verified_at = datetime.now(timezone.utc)
+        await s.commit()
+
+    state = await _seed_state(factory, "google")
+    confirmed = await _cb(client, "google", state)
+    assert confirmed.status_code == 302
+    code = up.parse_qs(up.urlparse(confirmed.headers["location"]).query)["code"][0]
+    async with factory() as s:
+        assert (await s.scalars(select(User.id))).one() == user_id
+        linked = (await s.scalars(select(AuthIdentity).where(AuthIdentity.provider == "google"))).one()
+        issued = (await s.scalars(select(OAuthCode))).one()
+        assert linked.user_id == issued.user_id == user_id
+        assert issued.code_hash == _hash(code)
 
 
 @pytest.mark.asyncio
@@ -470,6 +597,7 @@ async def test_callback_accepts_real_provider_shape_code_state_only(client, fact
     resp = await client.get(
         "/auth/oauth/google/callback",
         params={"code": "prov-code", "state": raw_state},  # no redirect_uri
+        headers={"Cookie": f"{BROWSER_COOKIE}={BROWSER_NONCE}"},
         follow_redirects=False,
     )
     assert resp.status_code == 302  # NOT 422

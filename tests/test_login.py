@@ -6,6 +6,7 @@ httpOnly cookie (both channels, user-confirmed). Bad creds → 401.
 
 Same local-app harness as test_signup (get_session → TEST_DATABASE_URL).
 """
+import secrets
 import uuid
 
 import pytest
@@ -80,6 +81,19 @@ async def test_login_by_email_returns_tokens(client, seeded_user):
     )
     assert resp.status_code == 200
     assert resp.json()["access_token"]
+
+
+async def test_email_login_uses_only_email_owner(client, factory, seeded_user):
+    email = seeded_user["email"]
+    other_password = secrets.token_urlsafe()
+    async with factory.begin() as s:
+        s.add(User(username=email, email="legacy@example.com", password_hash=hash_password(other_password)))
+
+    owner = await client.post("/auth/login", json={"identifier": email, "password": seeded_user["password"]})
+    assert owner.status_code == 200
+    assert verify_access(owner.json()["access_token"])["email"] == email
+    other = await client.post("/auth/login", json={"identifier": email, "password": other_password})
+    assert other.status_code == 401
 
 
 @pytest.mark.asyncio

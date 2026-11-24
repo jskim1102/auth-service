@@ -30,6 +30,9 @@ async function get(path, token) {
 export const signup = (username, email, password) =>
   post('/auth/signup', { username, email, password })
 
+export const verifyEmail = (token) => post('/auth/email/verify', { token })
+export const resendVerification = (email) => post('/auth/email/verify/resend', { email })
+
 // POST /auth/login {identifier,password} -> {access_token} (+ refresh httpOnly cookie & body)
 export const login = (identifier, password) =>
   post('/auth/login', { identifier, password })

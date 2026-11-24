@@ -7,6 +7,7 @@ without the caller having to `source .env` first. Real env vars already set win.
 import os
 from pathlib import Path
 
+import pytest
 import pytest_asyncio
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -26,6 +27,17 @@ def _load_env() -> None:
 
 
 _load_env()
+
+
+@pytest.fixture(autouse=True)
+def smtp_outbox(monkeypatch):
+    messages = []
+
+    async def capture(message, **kwargs):
+        messages.append(message)
+
+    monkeypatch.setattr("aiosmtplib.send", capture)
+    return messages
 
 
 @pytest_asyncio.fixture(autouse=True)

@@ -1,6 +1,7 @@
 import { Routes, Route, Navigate, NavLink } from 'react-router-dom'
 import Login from './pages/Login.jsx'
 import Signup from './pages/Signup.jsx'
+import VerifyEmail from './pages/VerifyEmail.jsx'
 import ForgotPassword from './pages/ForgotPassword.jsx'
 import FindUsername from './pages/FindUsername.jsx'
 import ResetPassword from './pages/ResetPassword.jsx'
@@ -19,6 +20,7 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Login />} />
           <Route path="/signup" element={<Signup />} />
+          <Route path="/verify-email" element={<VerifyEmail />} />
           <Route path="/forgot" element={<ForgotPassword />} />
           <Route path="/find-id" element={<FindUsername />} />
           <Route path="/reset" element={<ResetPassword />} />

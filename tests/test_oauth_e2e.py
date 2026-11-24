@@ -21,11 +21,13 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 import app.oauth.providers as providers
 from app.db import get_session, make_engine
-from app.routes.oauth import router
+from app.models import AuthIdentity, User
+from app.routes.oauth import BROWSER_COOKIE, router
 from app.tokens import verify_access
 from tests.test_migration import _async_test_url
 
@@ -109,18 +111,21 @@ async def client(factory):
 
     app.dependency_overrides[get_session] = _override_session
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+    async with AsyncClient(transport=transport, base_url="https://test") as ac:
         yield ac
 
 
-@pytest.mark.parametrize("provider", ["google", "kakao", "naver"])
+@pytest.mark.parametrize(("provider", "expected_email"), [
+    ("google", "e2e-google@e.com"), ("kakao", "e2e-kakao@e.com"), ("naver", None),
+])
 @pytest.mark.asyncio
-async def test_oauth_full_round_trip_real_provider_shape(client, provider, monkeypatch):
+async def test_oauth_full_round_trip_real_provider_shape(client, factory, provider, expected_email, monkeypatch):
     _install_transport(monkeypatch, provider)
 
     # 1. authorize → 302 with params a real provider accepts.
     authz = await client.get(f"/auth/oauth/{provider}/authorize", follow_redirects=False)
     assert authz.status_code == 302
+    assert client.cookies.get(BROWSER_COOKIE)
     authz_qs = up.parse_qs(up.urlparse(authz.headers["location"]).query)
     assert authz_qs["response_type"] == ["code"]
     assert authz_qs["client_id"][0]
@@ -144,7 +149,9 @@ async def test_oauth_full_round_trip_real_provider_shape(client, provider, monke
     assert loc.startswith(SUCCESS_URL)
     assert "access_token" not in loc and "refresh_token" not in loc  # no raw tokens in URL
     # #28 P1: callback does NOT set the refresh cookie — exchange is the sole issuer.
-    assert "set-cookie" not in {k.lower() for k in cb.headers}
+    assert not list(client.cookies)
+    header, = cb.headers.get_list("set-cookie")
+    assert header.startswith(BROWSER_COOKIE + "=") and "Max-Age=0" in header
     one_time = up.parse_qs(up.urlparse(loc).query)["code"][0]
 
     # 4. exchange the one-time code → real tokens + the refresh httpOnly cookie.
@@ -153,8 +160,15 @@ async def test_oauth_full_round_trip_real_provider_shape(client, provider, monke
     assert "httponly" in ex.headers.get("set-cookie", "").lower()  # cookie issued HERE
     body = ex.json()
     assert body["access_token"] and body["refresh_token"]
-    assert verify_access(body["access_token"])["email"] == REAL_USERINFO[provider].get("email") \
-        or verify_access(body["access_token"])["sub"]  # token belongs to the provisioned user
+    claims = verify_access(body["access_token"])
+    async with factory() as s:
+        user = (await s.scalars(select(User))).one()
+        identity = (await s.scalars(select(AuthIdentity))).one()
+    assert claims["sub"] == str(user.id)
+    assert claims["email"] == user.email == expected_email
+    assert (user.email_verified_at is not None) == (expected_email is not None)
+    assert identity.user_id == user.id and identity.provider == provider
+    assert identity.email == f"e2e-{provider}@e.com"
     # reuse of the one-time code fails.
     reuse = await client.post("/auth/oauth/exchange", json={"code": one_time})
     assert reuse.status_code == 400
@@ -166,6 +180,7 @@ async def test_oauth_state_is_single_use_across_round_trip(client, monkeypatch):
     _install_transport(monkeypatch, "google")
     authz = await client.get("/auth/oauth/google/authorize", follow_redirects=False)
     real_state = up.parse_qs(up.urlparse(authz.headers["location"]).query)["state"][0]
+    nonce = client.cookies[BROWSER_COOKIE]
 
     first = await client.get(
         "/auth/oauth/google/callback",
@@ -174,6 +189,7 @@ async def test_oauth_state_is_single_use_across_round_trip(client, monkeypatch):
     assert first.status_code == 302
     replay = await client.get(
         "/auth/oauth/google/callback",
+        headers={"Cookie": f"{BROWSER_COOKIE}={nonce}"},
         params={"code": "c2", "state": real_state}, follow_redirects=False,
     )
     assert replay.status_code == 400  # state already consumed
@@ -183,10 +199,6 @@ async def test_oauth_state_is_single_use_across_round_trip(client, monkeypatch):
 async def test_oauth_id_only_round_trip_no_email(client, factory, monkeypatch):
     # #26 e2e: Kakao pre-email-review returns {id, kakao_account:{}} (NO email).
     # Full round-trip must still complete → id-only user (email NULL) + tokens.
-    from sqlalchemy import select
-
-    from app.models import AuthIdentity, User
-
     class _Resp:
         def __init__(self, p):
             self._p = p
@@ -237,10 +249,6 @@ async def test_oauth_kakao_nickname_backfills_username(client, factory, monkeypa
     # profile_nickname consent (KAKAO_SCOPE): userinfo carries
     # kakao_account.profile.nickname and it lands in users.username so the
     # operator dashboard can identify id-only Kakao accounts.
-    from sqlalchemy import select
-
-    from app.models import User
-
     class _Resp:
         def __init__(self, p):
             self._p = p

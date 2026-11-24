@@ -4,7 +4,10 @@
 the state + PKCE code_verifier are persisted (oauth_states) for the callback to
 consume. Unsupported provider → 404. client_id comes from env.
 """
+import hashlib
 import urllib.parse as up
+from datetime import datetime, timedelta, timezone
+from http.cookies import SimpleCookie
 
 import pytest
 import pytest_asyncio
@@ -14,7 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.db import get_session, make_engine
 from app.models import OAuthState
-from app.routes.oauth import router
+from app.routes.oauth import BROWSER_COOKIE, router
 from sqlalchemy import select
 from tests.test_migration import _async_test_url
 
@@ -118,7 +121,11 @@ async def test_authorize_kakao_scope_override_included(client, factory, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_authorize_persists_state_row(client, factory):
+@pytest.mark.parametrize("secure", [True, False])
+async def test_authorize_persists_state_row(client, factory, monkeypatch, secure):
+    monkeypatch.setenv("COOKIE_SECURE", str(secure))
+    monkeypatch.setenv("OAUTH_STATE_TTL", "123")
+    before = datetime.now(timezone.utc)
     resp = await client.get("/auth/oauth/google/authorize", follow_redirects=False)
     assert resp.status_code == 302
     async with factory() as s:
@@ -131,7 +138,15 @@ async def test_authorize_persists_state_row(client, factory):
     # state is stored HASHED, never the raw value that went to the provider.
     location = resp.headers["location"]
     raw_state = up.parse_qs(up.urlparse(location).query)["state"][0]
-    assert row.state_hash != raw_state
+    assert row.state_hash == hashlib.sha256(raw_state.encode()).hexdigest()
+    cookie = SimpleCookie(resp.headers["set-cookie"])[BROWSER_COOKIE]
+    assert cookie.value and cookie.value != raw_state
+    assert row.browser_hash == hashlib.sha256(cookie.value.encode()).hexdigest()
+    assert cookie["httponly"] and cookie["samesite"].lower() == "lax"
+    assert cookie["path"] == "/auth/oauth" and bool(cookie["secure"]) == secure
+    ttl = timedelta(seconds=int(cookie["max-age"]))
+    assert ttl == timedelta(seconds=123)
+    assert before + ttl <= row.expires_at <= datetime.now(timezone.utc) + ttl
 
 
 @pytest.mark.asyncio
@@ -187,7 +202,7 @@ def test_normalize_naver_userinfo():
     assert out == {
         "provider_uid": "n-9",
         "email": "naver-user@naver.com",
-        "email_verified": True,
+        "email_verified": False,
         "username_hint": "naver-user",
     }
 

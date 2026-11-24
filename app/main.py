@@ -6,6 +6,7 @@ rewritten). Add new routers/middleware here.
 """
 from fastapi import FastAPI
 
+from app.routes.auth_email import router as auth_email_router
 from app.routes.auth_find import router as auth_find_router
 from app.routes.auth_local import router as auth_local_router
 from app.routes.auth_reset import router as auth_reset_router
@@ -23,6 +24,7 @@ apply_security(app)
 
 # Local auth (signup / login / logout / token refresh).
 app.include_router(auth_local_router)
+app.include_router(auth_email_router)
 app.include_router(auth_token_router)
 # Password reset + username (아이디) recovery.
 app.include_router(auth_reset_router)

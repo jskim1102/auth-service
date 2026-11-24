@@ -8,10 +8,13 @@ Inspection uses the async engine via run_sync — the project ships only asyncpg
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import inspect
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy import inspect, select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.models import AuthIdentity, User
 
 
 def _async_test_url() -> str:
@@ -22,6 +25,7 @@ def _async_test_url() -> str:
 
 
 def _alembic(*args: str):
+    _async_test_url()  # env.py falls back to DATABASE_URL if TEST_DATABASE_URL is absent.
     # conftest loaded .env into os.environ; pass it through so env.py sees TEST_DATABASE_URL.
     # Invoke via the current interpreter (sys.executable -m alembic) so the test
     # passes even when the venv isn't activated on PATH (#29).
@@ -45,16 +49,18 @@ async def _inspect(fn):
 
 @pytest.fixture(scope="module", autouse=True)
 def migrated_db():
-    # Clean slate then upgrade — repeatable on the persistent test postgres.
-    down = _alembic("downgrade", "base")
-    assert down.returncode == 0, down.stderr
+    # The per-test cleanup needs the current tables, even on a fresh test DB.
     up = _alembic("upgrade", "head")
     assert up.returncode == 0, up.stderr
-    yield
 
 
 @pytest.mark.asyncio
 async def test_all_four_tables_created():
+    # Run after _clean_db: the historical NOT NULL downgrade predates id-only users.
+    down = _alembic("downgrade", "base")
+    assert down.returncode == 0, down.stderr
+    up = _alembic("upgrade", "head")
+    assert up.returncode == 0, up.stderr
     tables = set(await _inspect(lambda insp: insp.get_table_names()))
     assert {"users", "auth_identities", "refresh_tokens", "password_resets"} <= tables
 
@@ -102,3 +108,82 @@ async def test_password_resets_fk():
         lambda insp: {fk["referred_table"] for fk in insp.get_foreign_keys("password_resets")}
     )
     assert "users" in fk_tables
+
+
+@pytest.mark.asyncio
+async def test_email_verification_migration_preserves_existing_user():
+    down = _alembic("downgrade", "b23f467001cb")
+    assert down.returncode == 0, down.stderr
+    engine = create_async_engine(_async_test_url())
+    try:
+        try:
+            assert "email_verifications" not in await _inspect(lambda i: i.get_table_names())
+            assert "email_verified_at" not in await _inspect(
+                lambda i: [c["name"] for c in i.get_columns("users")]
+            )
+            async with engine.begin() as conn:
+                await conn.execute(text("INSERT INTO users (email) VALUES ('legacy@example.com')"))
+        finally:
+            up = _alembic("upgrade", "head")
+            assert up.returncode == 0, up.stderr
+
+        async with engine.connect() as conn:
+            result = await conn.execute(text(
+                "SELECT email_verified_at FROM users WHERE email = 'legacy@example.com'"
+            ))
+            assert result.scalar_one() is None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_email_verification_schema():
+    user_columns = await _inspect(lambda i: {c["name"]: c for c in i.get_columns("users")})
+    assert user_columns["email_verified_at"]["type"].timezone
+    assert user_columns["email_verified_at"]["nullable"]
+    columns = await _inspect(lambda i: {c["name"]: c for c in i.get_columns("email_verifications")})
+    assert set(columns) == {"id", "token_hash", "user_id", "expires_at", "used"}
+    assert columns["expires_at"]["type"].timezone
+    assert ["token_hash"] in await _inspect(
+        lambda i: [c["column_names"] for c in i.get_unique_constraints("email_verifications")]
+    )
+    fks = await _inspect(lambda i: i.get_foreign_keys("email_verifications"))
+    assert any(fk["constrained_columns"] == ["user_id"] and fk["referred_table"] == "users"
+               and fk["referred_columns"] == ["id"] for fk in fks)
+
+
+@pytest.mark.asyncio
+async def test_backfill_provider_verified_emails():
+    down = _alembic("downgrade", "aa038b574ef1")
+    assert down.returncode == 0, down.stderr
+    engine = create_async_engine(_async_test_url())
+    sessions = async_sessionmaker(engine)
+    prior = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    try:
+        try:
+            async with sessions.begin() as session:
+                for name, provider in [
+                    ("local", "local"), ("naver", "naver"), ("google", "google"),
+                    ("kakao", "kakao"), ("id-only", "kakao"), ("verified", "google"),
+                ]:
+                    user = User(
+                        username=name,
+                        email=None if name == "id-only" else f"{name}@example.com",
+                        email_verified_at=prior if name == "verified" else None,
+                    )
+                    session.add(user)
+                    await session.flush()
+                    session.add(AuthIdentity(user_id=user.id, provider=provider, provider_uid=name))
+        finally:
+            up = _alembic("upgrade", "head")
+            assert up.returncode == 0, up.stderr
+
+        async with sessions() as session:
+            rows = await session.execute(select(User.username, User.email_verified_at))
+            times = dict(rows.all())
+        assert set(times) == {"local", "naver", "google", "kakao", "id-only", "verified"}
+        assert times["google"] is not None and times["kakao"] is not None
+        assert times["local"] is times["naver"] is times["id-only"] is None
+        assert times["verified"] == prior
+    finally:
+        await engine.dispose()

@@ -10,15 +10,17 @@ AND set as an httpOnly cookie — the SAME value in both channels (user-confirme
 """
 import os
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Cookie, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
+from app.email import send_verification_email
 from app.models import AuthIdentity, User
 from app.refresh import issue_refresh, revoke_refresh
+from app.routes.auth_email import issue_verification
 from app.security.hashing import hash_password, verify_password
 from app.security.middleware import limiter, login_limit
 from app.tokens import issue_access
@@ -48,7 +50,7 @@ def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
 
 class SignupIn(BaseModel):
     # Input validation (#29): non-empty username, valid email, password >= 8 chars.
-    username: str = Field(min_length=3, max_length=64)
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[^@]+$")
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
 
@@ -65,7 +67,9 @@ class LogoutIn(BaseModel):
 
 
 @router.post("/signup", status_code=status.HTTP_201_CREATED)
-async def signup(body: SignupIn, session: AsyncSession = Depends(get_session)):
+async def signup(
+    body: SignupIn, background_tasks: BackgroundTasks, session: AsyncSession = Depends(get_session)
+):
     existing = (
         await session.execute(
             select(User).where(
@@ -87,13 +91,20 @@ async def signup(body: SignupIn, session: AsyncSession = Depends(get_session)):
         session.add(
             AuthIdentity(user_id=user.id, provider="local", provider_uid=body.email)
         )
+        token = issue_verification(session, user.id)
         await session.commit()
     except IntegrityError:
         # Lost a race against a concurrent signup with the same email/username.
         await session.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "email or username already registered")
 
+    background_tasks.add_task(send_verification_email, body.email, token)
     return {"id": user.id, "email": user.email, "username": user.username}
+
+
+def user_by_identifier(identifier: str):
+    column = User.email if "@" in identifier else User.username
+    return select(User).where(column == identifier)
 
 
 @router.post("/login")
@@ -104,13 +115,8 @@ async def login(
     response: Response,
     session: AsyncSession = Depends(get_session),
 ):
-    user = (
-        await session.execute(
-            select(User).where(
-                (User.email == body.identifier) | (User.username == body.identifier)
-            )
-        )
-    ).scalar_one_or_none()
+    # Finish issuing this login's refresh before a password reset can change the password.
+    user = await session.scalar(user_by_identifier(body.identifier).with_for_update(read=True))
     # Same 401 for unknown user and bad password — no account enumeration.
     if user is None or user.password_hash is None or not verify_password(
         body.password, user.password_hash

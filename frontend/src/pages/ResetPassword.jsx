@@ -21,8 +21,12 @@ export default function ResetPassword() {
       if (res.status === 204) {
         setNotice({ status: 'ok', text: '비밀번호가 변경되었습니다. 로그인하세요.' })
         setTimeout(() => navigate('/'), 800)
-      } else {
+      } else if (res.status === 400) {
         setNotice({ status: 'error', text: '재설정 실패 — 토큰이 만료되었거나 이미 사용되었습니다.' })
+      } else if (res.status === 422) {
+        setNotice({ status: 'error', text: '새 비밀번호는 8 ~ 128자로 입력하세요.' })
+      } else {
+        setNotice({ status: 'error', text: '비밀번호를 변경하지 못했어요. 잠시 후 다시 시도하세요.' })
       }
     } catch {
       setNotice({ status: 'error', text: '서버에 연결할 수 없습니다.' })

@@ -13,6 +13,7 @@ from sqlalchemy import (
     ForeignKey,
     String,
     UniqueConstraint,
+    false,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -27,6 +28,7 @@ class User(Base):
     # Nullable: SNS id-only users (e.g. Kakao pre-email-review, Apple Hide-My-Email)
     # provision with NO email. UNIQUE kept — Postgres allows multiple NULLs (#26).
     email: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # SNS-only users have no username/password — both nullable for zero-friction signup.
     username: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
     password_hash: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -77,6 +79,16 @@ class PasswordReset(Base):
     used: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
+class EmailVerification(Base):
+    __tablename__ = "email_verifications"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String, unique=True, nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used: Mapped[bool] = mapped_column(Boolean, server_default=false(), nullable=False)
+
+
 class OAuthState(Base):
     """CSRF state + PKCE verifier minted at authorize, consumed once at callback (F8).
 
@@ -87,6 +99,7 @@ class OAuthState(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     state_hash: Mapped[str] = mapped_column(String, unique=True, nullable=False)
+    browser_hash: Mapped[str | None] = mapped_column(String, nullable=True)
     code_verifier: Mapped[str] = mapped_column(String, nullable=False)  # PKCE verifier
     provider: Mapped[str] = mapped_column(String, nullable=False)  # naver|kakao|google
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

@@ -8,6 +8,7 @@ Same local-app harness as the other phase5 tests.
 """
 import asyncio
 import hashlib
+import secrets
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -16,12 +17,14 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.db import get_session, make_engine
 from app.models import PasswordReset, User
-from app.routes.auth_reset import router
+from app.refresh import issue_refresh, rotate_refresh
+from app.routes.auth_reset import ResetIn, reset, router
+from app.routes.auth_token import router as token_router
 from app.security.hashing import hash_password, verify_password
 from tests.test_migration import _async_test_url
 
@@ -43,6 +46,7 @@ async def factory():
 async def client(factory):
     app = FastAPI()
     app.include_router(router)
+    app.include_router(token_router)
 
     async def _override_session():
         async with factory() as s:
@@ -118,8 +122,98 @@ async def test_reset_already_used_token_returns_400(client, factory):
 
 @pytest.mark.asyncio
 async def test_reset_unknown_token_returns_400(client):
-    resp = await client.post("/auth/password/reset", json={"token": "no-such-token", "new_password": "X1!"})
+    resp = await client.post("/auth/password/reset", json={"token": "no-such-token", "new_password": "BrandNew1!"})
     assert resp.status_code == 400
+
+
+@pytest.mark.parametrize(("invalid_length", "valid_length"), [(7, 8), (129, 128)])
+async def test_reset_password_length_checked_before_consume(client, factory, invalid_length, valid_length):
+    _, raw = await _make_user_with_token(factory)
+    password = secrets.token_hex(65)
+    invalid = await client.post("/auth/password/reset", json={
+        "token": raw, "new_password": password[:invalid_length],
+    })
+    assert invalid.status_code == 422
+    async with factory() as s:
+        assert (await s.scalars(select(PasswordReset.used))).one() is False
+    valid = await client.post("/auth/password/reset", json={
+        "token": raw, "new_password": password[:valid_length],
+    })
+    assert valid.status_code == 204
+
+
+async def test_reset_revokes_all_sessions_for_its_user(client, factory):
+    email, raw = await _make_user_with_token(factory)
+    async with factory() as s:
+        user_id = await s.scalar(select(User.id).where(User.email == email))
+        first = await issue_refresh(s, user_id)
+        second = await issue_refresh(s, user_id)
+        other = User(email="other@example.com")
+        s.add(other)
+        await s.flush()
+        unrelated = await issue_refresh(s, other.id)
+
+    response = await client.post("/auth/password/reset", json={
+        "token": raw, "new_password": secrets.token_urlsafe(),
+    })
+    assert response.status_code == 204
+    for token in (first, second):
+        response = await client.post("/auth/token/refresh", json={"refresh_token": token})
+        assert response.status_code == 401
+    response = await client.post("/auth/token/refresh", json={"refresh_token": unrelated})
+    assert response.status_code == 200
+
+
+async def test_reset_revokes_session_issued_during_reset(client, factory, monkeypatch):
+    email, raw = await _make_user_with_token(factory)
+    async with factory() as s:
+        user_id = await s.scalar(select(User.id).where(User.email == email))
+
+    async with factory() as resetting:
+        consume = resetting.scalar
+        concurrent_token = None
+
+        async def issue_after_consume(*args, **kwargs):
+            nonlocal concurrent_token
+            result = await consume(*args, **kwargs)
+            if concurrent_token is None:
+                async with factory() as issuer:
+                    concurrent_token = await issue_refresh(issuer, user_id)
+            return result
+
+        monkeypatch.setattr(resetting, "scalar", issue_after_consume)
+        await reset(ResetIn(token=raw, new_password=secrets.token_urlsafe()), resetting)
+
+    assert concurrent_token
+    response = await client.post("/auth/token/refresh", json={"refresh_token": concurrent_token})
+    assert response.status_code == 401
+
+
+async def test_reset_revokes_successor_committed_while_revoke_waits(client, factory, monkeypatch):
+    email, raw = await _make_user_with_token(factory)
+    async with factory() as rotating:
+        user_id = await rotating.scalar(select(User.id).where(User.email == email))
+        prior = await issue_refresh(rotating, user_id)
+        commit = rotating.commit
+        monkeypatch.setattr(rotating, "commit", rotating.flush)  # keep the rotation's row lock
+        successor = await rotate_refresh(rotating, prior)
+        waiting = text("""
+            SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+        """)
+        reset_request = asyncio.create_task(client.post("/auth/password/reset", json={
+            "token": raw, "new_password": secrets.token_urlsafe(),
+        }))
+        try:
+            async with asyncio.timeout(5):
+                while not await rotating.scalar(waiting):
+                    await asyncio.sleep(0.01)
+        finally:
+            await commit()
+            result = await reset_request
+    assert result.status_code == 204
+    refreshed = await client.post("/auth/token/refresh", json={"refresh_token": successor})
+    assert refreshed.status_code == 401
 
 
 @pytest.mark.asyncio

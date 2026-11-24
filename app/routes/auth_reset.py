@@ -15,15 +15,16 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.email import send_reset_email
-from app.models import PasswordReset, User
+from app.models import PasswordReset, RefreshToken, User
 from app.refresh import _is_retryable  # canonical deadlock/serialization SQLSTATE check (#10)
+from app.routes.auth_local import user_by_identifier
 from app.security.middleware import limiter, reset_limit
 from app.security.hashing import hash_password
 
@@ -67,7 +68,7 @@ class ResetRequestIn(BaseModel):
 
 class ResetIn(BaseModel):
     token: str
-    new_password: str
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 @router.post("/reset-request", status_code=status.HTTP_202_ACCEPTED)
@@ -75,13 +76,7 @@ class ResetIn(BaseModel):
 async def reset_request(
     request: Request, body: ResetRequestIn, session: AsyncSession = Depends(get_session)
 ):
-    user = (
-        await session.execute(
-            select(User).where(
-                (User.email == body.identifier) | (User.username == body.identifier)
-            )
-        )
-    ).scalar_one_or_none()
+    user = await session.scalar(user_by_identifier(body.identifier))
 
     # Only a real account WITH an email gets a token + email + a masked hint. An
     # unknown identifier or an email-less SNS id-only account → generic 202, no hint
@@ -103,48 +98,36 @@ async def reset_request(
     return _GENERIC_ACCEPTED
 
 
-async def _consume_token(session: AsyncSession, token_hash: str):
-    """Atomically consume an unused, unexpired reset token. Returns user_id or None.
-
-    Single conditional UPDATE (used=false AND not-expired → used=true RETURNING)
-    so concurrent resets of one token cannot all pass a stale "used=false" read
-    (the single-use TOCTOU, #15). Exactly one caller's UPDATE affects the row;
-    every other caller gets zero rows = already-consumed/expired/unknown → 400.
-    Deadlock/serialization (#10 family) → retry the idempotent consume once.
-    """
-    stmt = (
+@router.post("/reset", status_code=status.HTTP_204_NO_CONTENT)
+async def reset(body: ResetIn, session: AsyncSession = Depends(get_session)):
+    consume = (
         update(PasswordReset)
         .where(
-            PasswordReset.token_hash == token_hash,
+            PasswordReset.token_hash == _hash(body.token),
             PasswordReset.used.is_(False),
             PasswordReset.expires_at > func.now(),
         )
         .values(used=True)
         .returning(PasswordReset.user_id)
     )
-    for attempt in range(2):  # original try + one retry
+    for attempt in range(2):
         try:
-            won = (await session.execute(stmt)).first()
-            await session.commit()
-            return won[0] if won is not None else None
+            async with session.begin():
+                user_id = await session.scalar(consume)
+                if user_id is None:
+                    raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired reset token")
+                await session.execute(
+                    update(User).where(User.id == user_id)
+                    .values(password_hash=hash_password(body.new_password))
+                )
+                active = (RefreshToken.user_id == user_id, RefreshToken.revoked.is_(False))
+                while True:
+                    await session.execute(update(RefreshToken).where(*active).values(revoked=True))
+                    # A rotation that committed while UPDATE waited may have inserted a successor.
+                    if await session.scalar(select(RefreshToken.id).where(*active).limit(1)) is None:
+                        break
+            return
         except DBAPIError as exc:
-            await session.rollback()
-            if attempt == 0 and _is_retryable(exc):
-                continue
-            raise
-
-
-@router.post("/reset", status_code=status.HTTP_204_NO_CONTENT)
-async def reset(body: ResetIn, session: AsyncSession = Depends(get_session)):
-    # Atomic consume: only the winning caller gets a user_id and sets the password.
-    user_id = await _consume_token(session, _hash(body.token))
-    if user_id is None:
-        # Unknown, already-used, or expired token → 400 (no password change).
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired reset token")
-
-    user = (
-        await session.execute(select(User).where(User.id == user_id))
-    ).scalar_one()
-    user.password_hash = hash_password(body.new_password)
-    await session.commit()
+            if attempt or not _is_retryable(exc):
+                raise
 

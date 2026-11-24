@@ -131,3 +131,8 @@ async def test_signup_invalid_email_422(client):
 async def test_signup_short_username_422(client):
     resp = await client.post("/auth/signup", json=dict(_creds(), username="ab"))  # < 3
     assert resp.status_code == 422
+
+
+async def test_signup_rejects_at_in_username(client):
+    response = await client.post("/auth/signup", json=dict(_creds(), username="sample@example.com"))
+    assert response.status_code == 422

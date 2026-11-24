@@ -7,6 +7,8 @@ from app.main import app
 
 EXPECTED_ROUTES = {
     "/auth/signup",
+    "/auth/email/verify",
+    "/auth/email/verify/resend",
     "/auth/login",
     "/auth/logout",
     "/auth/token/refresh",

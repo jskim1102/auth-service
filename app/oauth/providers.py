@@ -196,12 +196,10 @@ def _normalize_userinfo(provider_name: str, data: dict) -> dict:
         if not uid:
             raise ProviderError("naver userinfo missing response.id")
         email = response.get("email")
-        # Naver has no explicit verified flag → a present (account-verified) email
-        # is treated as verified (assumption: Naver only returns the verified email).
         return {
             "provider_uid": str(uid),
             "email": email,
-            "email_verified": bool(email),
+            "email_verified": False,  # Naver exposes an editable contact address.
             "username_hint": _naver_username_hint(response, email),
         }
     raise ValueError(f"unknown provider for userinfo normalization: {provider_name}")

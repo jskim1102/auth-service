@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select, text, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,11 +23,12 @@ from app.db import get_session
 from app.models import AuthIdentity, OAuthCode, OAuthState, User
 from app.oauth.providers import ProviderError, exchange_code, fetch_userinfo, get_provider
 from app.refresh import _is_retryable, issue_refresh
-from app.routes.auth_local import _set_refresh_cookie
+from app.routes.auth_local import _cookie_secure, _set_refresh_cookie
 from app.security.redirects import is_allowed_redirect
 from app.tokens import issue_access
 
 router = APIRouter(prefix="/auth/oauth", tags=["oauth"])
+BROWSER_COOKIE = "oauth_browser_nonce"
 
 DEFAULT_STATE_TTL = 60 * 10  # 10 minutes — authorize→callback window
 DEFAULT_CODE_TTL = 60 * 2  # 2 minutes — callback→exchange window for the one-time code
@@ -44,7 +46,7 @@ def _code_ttl() -> int:
     return int(os.environ.get("OAUTH_CODE_TTL", DEFAULT_CODE_TTL))
 
 
-async def _consume_state(session: AsyncSession, state_hash: str, provider: str):
+async def _consume_state(session: AsyncSession, state_hash: str, provider: str, browser_hash: str):
     """Atomically consume a valid, unexpired, unused state for this provider.
 
     Single conditional UPDATE...RETURNING (no SELECT-then-UPDATE) so concurrent
@@ -56,6 +58,7 @@ async def _consume_state(session: AsyncSession, state_hash: str, provider: str):
         update(OAuthState)
         .where(
             OAuthState.state_hash == state_hash,
+            OAuthState.browser_hash == browser_hash,
             OAuthState.provider == provider,
             OAuthState.used.is_(False),
             OAuthState.expires_at > func.now(),
@@ -63,16 +66,16 @@ async def _consume_state(session: AsyncSession, state_hash: str, provider: str):
         .values(used=True)
         .returning(OAuthState.code_verifier)
     )
-    for attempt in range(2):
+    for _ in range(2):
         try:
             won = (await session.execute(stmt)).first()
             await session.commit()
             return won[0] if won is not None else None
         except DBAPIError as exc:
             await session.rollback()
-            if attempt == 0 and _is_retryable(exc):
-                continue
-            raise
+            if not _is_retryable(exc):
+                raise
+    return None
 
 
 def _pkce_pair() -> tuple[str, str]:
@@ -103,14 +106,17 @@ async def authorize(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "unsupported provider")
 
     raw_state = secrets.token_urlsafe(32)
+    browser_nonce = secrets.token_urlsafe(32)
+    ttl = _state_ttl()
     code_verifier, code_challenge = _pkce_pair()
 
     session.add(
         OAuthState(
             state_hash=_hash(raw_state),
+            browser_hash=_hash(browser_nonce),
             code_verifier=code_verifier,
             provider=provider,
-            expires_at=datetime.now(timezone.utc) + timedelta(seconds=_state_ttl()),
+            expires_at=datetime.now(timezone.utc) + timedelta(seconds=ttl),
             used=False,
         )
     )
@@ -135,7 +141,12 @@ async def authorize(
         # denial. Its documented reprompt mode is the one-time recovery path.
         params["auth_type"] = "reprompt"
     consent_url = f"{prov.authorize_url}?{urlparse.urlencode(params)}"
-    return RedirectResponse(consent_url, status_code=status.HTTP_302_FOUND)
+    response = RedirectResponse(consent_url, status_code=status.HTTP_302_FOUND)
+    response.set_cookie(
+        BROWSER_COOKIE, browser_nonce, max_age=ttl, path=router.prefix,
+        httponly=True, samesite="lax", secure=_cookie_secure(),
+    )
+    return response
 
 
 def _success_redirect() -> str:
@@ -148,6 +159,14 @@ def _success_redirect() -> str:
     """
     base = (os.environ.get("OAUTH_REDIRECT_BASE") or "").rstrip("/")
     return f"{base}/auth/callback"
+
+
+def _callback_redirect(location: str) -> RedirectResponse:
+    response = RedirectResponse(location, status_code=status.HTTP_302_FOUND)
+    response.delete_cookie(
+        BROWSER_COOKIE, path=router.prefix, httponly=True, samesite="lax", secure=_cookie_secure(),
+    )
+    return response
 
 
 async def _backfill_username(
@@ -169,6 +188,8 @@ async def _backfill_username(
     if not base:
         return
     for candidate in (base, f"{base}-{provider_uid[-4:]}"):
+        if "@" in candidate:
+            continue
         taken = (
             await session.execute(
                 select(User.id).where(
@@ -198,7 +219,7 @@ async def _backfill_verified_email(
     """
 
     user = (
-        await session.execute(select(User).where(User.id == user_id))
+        await session.execute(select(User).where(User.id == user_id).with_for_update())
     ).scalar_one_or_none()
     if user is None or user.email:
         return
@@ -215,6 +236,7 @@ async def _backfill_verified_email(
     try:
         async with session.begin_nested():
             user.email = verified_email
+            user.email_verified_at = func.now()
             await session.flush()
     except IntegrityError:
         return
@@ -250,9 +272,13 @@ async def callback(
     success_url = _success_redirect()
     if not is_allowed_redirect(success_url):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "success redirect not allowed")
+    sep = "&" if urlparse.urlparse(success_url).query else "?"
 
     # Atomically consume the state (CSRF + PKCE verifier). Unknown/used/expired → 400.
-    code_verifier = await _consume_state(session, _hash(state), provider)
+    browser_nonce = request.cookies.get(BROWSER_COOKIE)
+    if not browser_nonce:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired state")
+    code_verifier = await _consume_state(session, _hash(state), provider, _hash(browser_nonce))
     if code_verifier is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired state")
 
@@ -293,19 +319,22 @@ async def callback(
         if raw_email and not identity.email:
             # Keep newly consented provider profile data on the identity too.
             identity.email = raw_email
+        if verified_email is not None:
+            await _backfill_verified_email(session, user_id, verified_email)
     elif verified_email is not None:
-        # Verified email: link to the account that already owns it (local signup or
-        # another provider) else create one with that email (account-linking decision).
-        existing = (
-            await session.execute(select(User).where(User.email == verified_email))
-        ).scalar_one_or_none()
-        if existing is not None:
+        # A simultaneous signup can claim this address before provisioning completes.
+        user_id = await session.scalar(
+            insert(User).values(email=verified_email, email_verified_at=func.now())
+            .on_conflict_do_nothing(index_elements=[User.email])
+            .returning(User.id)
+        )
+        if user_id is None:
+            existing = (await session.scalars(
+                select(User).where(User.email == verified_email).with_for_update()
+            )).one()
+            if existing.password_hash is not None and existing.email_verified_at is None:
+                return _callback_redirect(f"{success_url}{sep}error=account_exists_unverified")
             user_id = existing.id
-        else:
-            user = User(email=verified_email, username=None, password_hash=None)
-            session.add(user)
-            await session.flush()
-            user_id = user.id
     else:
         # id-only provisioning (#26): no email or unverified (e.g. Kakao pre-review,
         # Apple Hide-My-Email). Create a user with email NULL, identified ONLY by
@@ -321,11 +350,6 @@ async def callback(
         session.add(
             AuthIdentity(user_id=user_id, provider=provider, provider_uid=provider_uid, email=raw_email)
         )
-
-    if verified_email is not None:
-        # A user may grant email after an earlier id-only login. Rehydrate the
-        # existing row so deleting/recreating local state does not strand it.
-        await _backfill_verified_email(session, user_id, verified_email)
 
     username_hint = profile.get("username_hint") or profile.get("nickname")
     if isinstance(username_hint, str) and username_hint.strip():
@@ -348,9 +372,8 @@ async def callback(
     )
     await session.commit()
 
-    sep = "&" if urlparse.urlparse(success_url).query else "?"
     location = f"{success_url}{sep}{urlparse.urlencode({'code': one_time})}"
-    return RedirectResponse(location, status_code=status.HTTP_302_FOUND)
+    return _callback_redirect(location)
 
 
 class ExchangeIn(BaseModel):
