@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { verifyEmail } from '../api.js'
+import { refreshAccess, verifyEmail } from '../api.js'
+import { getToken, setToken } from '../auth-store.js'
 import { Notice } from '../components.jsx'
 import ResendVerification from '../ResendVerification.jsx'
 
@@ -9,21 +10,34 @@ function VerifyToken({ token }) {
 
   async function onVerify() {
     setState('pending')
+    let access
     try {
-      const res = await verifyEmail(token)
+      access = getToken()
+      if (!access) {
+        const refresh = await refreshAccess()
+        if (refresh.ok) access = (await refresh.json()).access_token
+        if (!access) {
+          setState('login')
+          return
+        }
+        setToken(access)
+      }
+      const res = await verifyEmail(token, access)
       if (res.status === 204) setState('verified')
+      else if (res.status === 401) setState('login')
       else if (res.status === 400) setState('invalid')
       else setState('failed')
     } catch {
-      setState('offline')
+      setState(access ? 'offline' : 'login')
     }
   }
 
   if (state === 'verified') return <Notice status="ok">이메일 인증이 완료됐어요.</Notice>
+  if (state === 'login') return <Notice status="error">로그인한 뒤 메일의 링크를 다시 누르세요.</Notice>
   if (state === 'invalid') {
     return (
       <>
-        <Notice status="error">링크가 만료됐거나 이미 쓴 링크예요.</Notice>
+        <Notice status="error">링크가 만료됐거나 이미 사용됐거나 다른 계정으로 로그인했어요.</Notice>
         <ResendVerification />
       </>
     )

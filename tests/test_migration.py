@@ -187,3 +187,49 @@ async def test_backfill_provider_verified_emails():
         assert times["verified"] == prior
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_clear_legacy_naver_emails():
+    down = _alembic("downgrade", "a7bd24c390e1")
+    assert down.returncode == 0, down.stderr
+    engine = create_async_engine(_async_test_url())
+    sessions = async_sessionmaker(engine)
+    prior = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    accounts = [
+        ("legacy", ["naver"], None, None),
+        ("password", ["naver"], "test-hash", None),
+        ("verified", ["naver"], None, prior),
+        ("mixed", ["naver", "kakao"], None, None),
+        ("kakao", ["kakao"], None, None),
+        ("local", ["local"], "test-hash", None),
+        ("unlinked", [], None, None),
+    ]
+    try:
+        try:
+            async with sessions.begin() as session:
+                for name, providers, password_hash, verified_at in accounts:
+                    user = User(username=name, email=f"{name}@example.com",
+                                password_hash=password_hash, email_verified_at=verified_at)
+                    session.add(user)
+                    await session.flush()
+                    for provider in providers:
+                        session.add(AuthIdentity(user_id=user.id, provider=provider, provider_uid=name,
+                                                 email=f"contact-{name}@example.com"))
+        finally:
+            up = _alembic("upgrade", "head")
+            assert up.returncode == 0, up.stderr
+
+        async with sessions() as session:
+            users = await session.execute(select(User.username, User.email, User.password_hash, User.email_verified_at))
+            assert set(users) == {
+                (name, None if name == "legacy" else f"{name}@example.com", password_hash, verified_at)
+                for name, _, password_hash, verified_at in accounts
+            }
+            identities = await session.execute(select(AuthIdentity.provider, AuthIdentity.provider_uid, AuthIdentity.email))
+            assert set(identities) == {
+                (provider, name, f"contact-{name}@example.com")
+                for name, providers, _, _ in accounts for provider in providers
+            }
+    finally:
+        await engine.dispose()

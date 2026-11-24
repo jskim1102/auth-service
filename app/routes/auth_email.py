@@ -12,6 +12,7 @@ from app.db import get_session
 from app.email import send_verification_email
 from app.models import EmailVerification, User
 from app.refresh import _hash, _is_retryable
+from app.routes.me import require_access_claims
 from app.security.middleware import limiter, reset_limit
 
 router = APIRouter(prefix="/auth/email/verify", tags=["auth"])
@@ -40,6 +41,7 @@ _VERIFY = text("""
     WITH consumed AS (
         UPDATE email_verifications SET used = true
         WHERE token_hash = :token_hash AND used = false AND expires_at > now()
+          AND user_id = :user_id
         RETURNING user_id
     )
     UPDATE users SET email_verified_at = COALESCE(users.email_verified_at, now())
@@ -49,11 +51,15 @@ _VERIFY = text("""
 
 
 @router.post("", status_code=status.HTTP_204_NO_CONTENT)
-async def verify_email(body: VerifyIn, session: AsyncSession = Depends(get_session)):
-    token_hash = _hash(body.token)
+async def verify_email(
+    body: VerifyIn,
+    claims: dict = Depends(require_access_claims),
+    session: AsyncSession = Depends(get_session),
+):
+    params = {"token_hash": _hash(body.token), "user_id": int(claims["sub"])}
     for _ in range(2):
         try:
-            user_id = await session.scalar(_VERIFY, {"token_hash": token_hash})
+            user_id = await session.scalar(_VERIFY, params)
             await session.commit()
             if user_id is not None:
                 return

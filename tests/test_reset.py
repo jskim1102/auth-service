@@ -58,13 +58,12 @@ async def client(factory):
         yield ac
 
 
-async def _make_user_with_token(factory, *, ttl_seconds=1800, used=False):
+async def _make_user_with_token(factory, *, ttl_seconds=1800, used=False, email="reset@example.com", verified_at=None):
     """Create a user with a known old password and a reset token; return (email, raw_token)."""
-    email = f"{uuid.uuid4().hex[:12]}@e.com"
     raw_token = uuid.uuid4().hex + uuid.uuid4().hex
     async with factory() as s:
         user = User(email=email, username=f"u-{uuid.uuid4().hex[:8]}",
-                    password_hash=hash_password("OldPass1!"))
+                    password_hash=hash_password("OldPass1!"), email_verified_at=verified_at)
         s.add(user)
         await s.flush()
         s.add(PasswordReset(
@@ -78,8 +77,13 @@ async def _make_user_with_token(factory, *, ttl_seconds=1800, used=False):
 
 
 @pytest.mark.asyncio
-async def test_reset_valid_token_sets_password_and_returns_204(client, factory):
-    email, raw = await _make_user_with_token(factory)
+@pytest.mark.parametrize(("email", "verified_at"), [
+    ("reset@example.com", None),
+    ("reset@example.com", datetime(2025, 1, 1, tzinfo=timezone.utc)),
+    (None, None),
+])
+async def test_reset_valid_token_sets_password_and_returns_204(client, factory, email, verified_at):
+    _, raw = await _make_user_with_token(factory, email=email, verified_at=verified_at)
     resp = await client.post("/auth/password/reset", json={"token": raw, "new_password": "BrandNew1!"})
     assert resp.status_code == 204
     async with factory() as s:
@@ -90,6 +94,10 @@ async def test_reset_valid_token_sets_password_and_returns_204(client, factory):
     assert not verify_password("OldPass1!", user.password_hash)
     assert user.password_hash.startswith("$argon2")
     assert row.used is True
+    if email and verified_at is None:
+        assert user.email_verified_at is not None
+    else:
+        assert user.email_verified_at == verified_at
 
 
 @pytest.mark.asyncio

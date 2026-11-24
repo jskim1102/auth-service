@@ -15,6 +15,7 @@ from app.db import get_session
 from app.models import EmailVerification, User
 from app.routes import auth_email, auth_local
 from app.security.middleware import apply_security, limiter, reset_limit
+from app.tokens import issue_access
 from tests.test_migration import _async_test_url
 
 VERIFY = "/auth/email/verify"
@@ -74,7 +75,16 @@ async def signup_token(client, credentials, smtp_outbox):
     return emailed_token(message)
 
 
-async def test_signup_login_and_verify(client, factory, credentials, signup_token):
+@pytest.fixture
+async def owner_headers(client, credentials, signup_token):
+    login = await client.post("/auth/login", json={
+        "identifier": credentials["username"], "password": credentials["password"],
+    })
+    assert login.status_code == 200
+    return {"Authorization": "Bearer " + login.json()["access_token"]}
+
+
+async def test_signup_login_and_verify(client, factory, owner_headers, signup_token):
     async with factory() as session:
         user = (await session.scalars(select(User))).one()
         token = (await session.scalars(select(EmailVerification))).one()
@@ -84,38 +94,56 @@ async def test_signup_login_and_verify(client, factory, credentials, signup_toke
         remaining = token.expires_at - datetime.now(timezone.utc)
         assert timedelta(hours=24) - timedelta(minutes=1) < remaining <= timedelta(hours=24)
 
-    login = await client.post("/auth/login", json={
-        "identifier": credentials["username"], "password": credentials["password"],
-    })
-    assert login.status_code == 200
-    verified = await client.post(VERIFY, json={"token": signup_token})
+    verified = await client.post(VERIFY, json={"token": signup_token}, headers=owner_headers)
     assert verified.status_code == 204 and verified.content == b""
-    assert (await client.post(VERIFY, json={"token": signup_token})).status_code == 400
+    assert (await client.post(VERIFY, json={"token": signup_token}, headers=owner_headers)).status_code == 400
     async with factory() as session:
         assert await session.scalar(select(User.email_verified_at)) is not None
         assert await session.scalar(select(EmailVerification.used)) is True
 
 
-async def test_expired_and_unknown_tokens(client, factory, signup_token):
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer invalid"}])
+async def test_verify_requires_access(client, factory, signup_token, headers):
+    response = await client.post(VERIFY, json={"token": signup_token}, headers=headers)
+    assert response.status_code == 401
+    async with factory() as session:
+        assert (await session.scalars(select(EmailVerification.used))).one() is False
+        assert (await session.scalars(select(User.email_verified_at))).one() is None
+
+
+async def test_verify_requires_token_owner(client, factory, signup_token):
+    async with factory.begin() as session:
+        other = User(email="other@example.com")
+        session.add(other)
+        await session.flush()
+        headers = {"Authorization": "Bearer " + issue_access(other)}
+    response = await client.post(VERIFY, json={"token": signup_token}, headers=headers)
+    assert response.status_code == 400
+    async with factory() as session:
+        assert (await session.scalars(select(EmailVerification.used))).one() is False
+        assert (await session.scalars(select(User.email_verified_at))).all() == [None, None]
+
+
+async def test_expired_and_unknown_tokens(client, factory, signup_token, owner_headers):
     async with factory.begin() as session:
         await session.execute(update(EmailVerification).values(
             expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
         ))
     for token in (signup_token, secrets.token_urlsafe()):
-        assert (await client.post(VERIFY, json={"token": token})).status_code == 400
+        assert (await client.post(VERIFY, json={"token": token}, headers=owner_headers)).status_code == 400
     async with factory() as session:
         assert await session.scalar(select(User.email_verified_at)) is None
         assert await session.scalar(select(EmailVerification.used)) is False
 
 
-async def test_concurrent_verify_consumes_token_exactly_once(client, signup_token):
+async def test_concurrent_verify_consumes_token_exactly_once(client, signup_token, owner_headers):
     responses = await asyncio.gather(*(
-        client.post(VERIFY, json={"token": signup_token}) for _ in range(CONCURRENT_REQUESTS)
+        client.post(VERIFY, json={"token": signup_token}, headers=owner_headers) for _ in range(CONCURRENT_REQUESTS)
     ))
     assert sorted(r.status_code for r in responses) == [204] + [400] * (CONCURRENT_REQUESTS - 1)
 
 
-async def test_resend(client, factory, credentials, signup_token, smtp_outbox):
+async def test_resend(client, factory, credentials, signup_token, smtp_outbox, owner_headers):
     smtp_outbox.clear()
     email = {"email": credentials["email"]}
     known = await client.post(RESEND, json=email)
@@ -126,7 +154,7 @@ async def test_resend(client, factory, credentials, signup_token, smtp_outbox):
     assert str(message["To"]) == credentials["email"]
     new_token = emailed_token(message)
     assert new_token != signup_token
-    assert (await client.post(VERIFY, json={"token": new_token})).status_code == 204
+    assert (await client.post(VERIFY, json={"token": new_token}, headers=owner_headers)).status_code == 204
     async with factory() as session:
         verified_at = await session.scalar(select(User.email_verified_at))
         assert verified_at is not None
@@ -134,7 +162,7 @@ async def test_resend(client, factory, credentials, signup_token, smtp_outbox):
     verified = await client.post(RESEND, json=email)
     assert verified.status_code == 202 and verified.content == known.content
     assert smtp_outbox == [message]
-    assert (await client.post(VERIFY, json={"token": signup_token})).status_code == 204
+    assert (await client.post(VERIFY, json={"token": signup_token}, headers=owner_headers)).status_code == 204
     async with factory() as session:
         assert await session.scalar(select(User.email_verified_at)) == verified_at
         assert len((await session.scalars(select(EmailVerification.id))).all()) == 2
@@ -166,7 +194,7 @@ async def test_mail_failure_keeps_signup_and_resend_responses(client, credential
 
 
 @pytest.mark.parametrize(("sqlstate", "failures", "status"), [("40P01", 1, 204), ("40001", 2, 400)])
-async def test_verify_retries_transaction_once(client, signup_token, monkeypatch, sqlstate, failures, status):
+async def test_verify_retries_transaction_once(client, signup_token, owner_headers, monkeypatch, sqlstate, failures, status):
     commit = AsyncSession.commit
     attempts = 0
 
@@ -180,7 +208,7 @@ async def test_verify_retries_transaction_once(client, signup_token, monkeypatch
         await commit(session)
 
     monkeypatch.setattr(AsyncSession, "commit", transient_commit_failure)
-    assert (await client.post(VERIFY, json={"token": signup_token})).status_code == status
+    assert (await client.post(VERIFY, json={"token": signup_token}, headers=owner_headers)).status_code == status
     assert attempts == 2
     if failures == 2:
-        assert (await client.post(VERIFY, json={"token": signup_token})).status_code == 204
+        assert (await client.post(VERIFY, json={"token": signup_token}, headers=owner_headers)).status_code == 204

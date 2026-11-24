@@ -8,10 +8,10 @@
 
 const BASE = (import.meta.env.VITE_API_BASE ?? '').replace(/\/$/, '')
 
-async function post(path, body) {
+async function post(path, body, headers = {}) {
   const res = await fetch(`${BASE}${path}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...headers },
     credentials: 'include', // refresh cookie is httpOnly (spec F4/F5)
     body: JSON.stringify(body),
   })
@@ -30,7 +30,9 @@ async function get(path, token) {
 export const signup = (username, email, password) =>
   post('/auth/signup', { username, email, password })
 
-export const verifyEmail = (token) => post('/auth/email/verify', { token })
+export const refreshAccess = () => post('/auth/token/refresh', {})
+export const verifyEmail = (token, access) =>
+  post('/auth/email/verify', { token }, { Authorization: `Bearer ${access}` })
 export const resendVerification = (email) => post('/auth/email/verify/resend', { email })
 
 // POST /auth/login {identifier,password} -> {access_token} (+ refresh httpOnly cookie & body)

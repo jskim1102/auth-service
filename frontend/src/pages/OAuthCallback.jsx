@@ -26,7 +26,7 @@ function exchangeOnce(code) {
 // the query (raw tokens are never put in the URL — spec F8). Exchange it for tokens.
 export default function OAuthCallback() {
   const [params] = useSearchParams()
-  const needsVerification = params.get('error') === 'account_exists_unverified'
+  const needsRecovery = params.get('error') === 'account_exists_unverified'
   const [notice, setNotice] = useState({ status: 'info', text: 'SNS 로그인 처리 중…' })
   const navigate = useNavigate()
 
@@ -36,8 +36,8 @@ export default function OAuthCallback() {
     if (error) {
       setNotice({
         status: 'error',
-        text: needsVerification
-          ? '이 이메일로 가입된 계정이 있어요. 가입 때 받은 메일로 인증을 마치거나 아이디 · 비밀번호로 로그인하세요.'
+        text: needsRecovery
+          ? '이 이메일로 가입된 계정이 있어요. 비밀번호 찾기로 계정을 되찾은 뒤 다시 SNS 로그인을 시도하세요.'
           : `SNS 로그인 실패: ${error}`,
       })
       return
@@ -64,7 +64,7 @@ export default function OAuthCallback() {
     return () => {
       active = false
     }
-  }, [params, navigate, needsVerification])
+  }, [params, navigate, needsRecovery])
 
   return (
     <section className="card">
@@ -72,7 +72,7 @@ export default function OAuthCallback() {
       <Notice status={notice.status}>{notice.text}</Notice>
       <p className="card-links">
         <Link to="/">로그인으로 돌아가기</Link>
-        {needsVerification && <Link to="/verify-email">인증 메일 다시 받기</Link>}
+        {needsRecovery && <Link to="/forgot">비밀번호 찾기</Link>}
       </p>
     </section>
   )

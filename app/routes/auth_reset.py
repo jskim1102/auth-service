@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -118,7 +118,12 @@ async def reset(body: ResetIn, session: AsyncSession = Depends(get_session)):
                     raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired reset token")
                 await session.execute(
                     update(User).where(User.id == user_id)
-                    .values(password_hash=hash_password(body.new_password))
+                    .values(
+                        password_hash=hash_password(body.new_password),
+                        email_verified_at=func.coalesce(
+                            User.email_verified_at, case((User.email.is_not(None), func.now()))
+                        ),
+                    )
                 )
                 active = (RefreshToken.user_id == user_id, RefreshToken.revoked.is_(False))
                 while True:

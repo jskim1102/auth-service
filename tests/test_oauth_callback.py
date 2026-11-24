@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import app.oauth.providers as providers
 from app.db import get_session, make_engine
 from app.models import AuthIdentity, OAuthCode, OAuthState, RefreshToken, User
+from app.routes import auth_email, auth_local, auth_reset, auth_token
 from app.routes.oauth import BROWSER_COOKIE, _consume_state, router
 from tests.test_migration import _async_test_url
 
@@ -125,6 +126,8 @@ def _mock_provider(monkeypatch):
 async def client(factory):
     app = FastAPI()
     app.include_router(router)
+    for routes in (auth_email, auth_local, auth_reset, auth_token):
+        app.include_router(routes.router)
 
     async def _override_session():
         async with factory() as s:
@@ -132,7 +135,7 @@ async def client(factory):
 
     app.dependency_overrides[get_session] = _override_session
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+    async with AsyncClient(transport=transport, base_url="https://test") as ac:
         yield ac
 
 
@@ -499,22 +502,22 @@ async def test_callback_no_email_returning_user_reused_by_uid(client, factory, _
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["local", "kakao"])
 async def test_callback_existing_email_links_new_provider_no_500(client, factory, _mock_provider, source):
-    verified_at = datetime.now(timezone.utc) if source == "local" else None
+    verified_at = datetime.now(timezone.utc)
     async with factory() as s:
-        u = User(email="sns@e.com", username="linked-user", email_verified_at=verified_at,
+        u = User(email="sns@example.com", username="linked-user", email_verified_at=verified_at,
                  password_hash="x" if source == "local" else None)
         s.add(u)
         await s.flush()
         existing_id = u.id
         s.add(AuthIdentity(user_id=u.id, provider=source, provider_uid="existing-user"))
         await s.commit()
-    _mock_provider["userinfo"] = {"sub": "ext-new", "email": "sns@e.com", "email_verified": True}
+    _mock_provider["userinfo"] = {"sub": "ext-new", "email": "sns@example.com", "email_verified": True}
     raw_state = await _seed_state(factory, "google")
     resp = await _cb(client, "google", raw_state)
     assert resp.status_code == 302
     code = up.parse_qs(up.urlparse(resp.headers["location"]).query)["code"][0]
     async with factory() as s:
-        users = (await s.execute(select(User).where(User.email == "sns@e.com"))).scalars().all()
+        users = (await s.execute(select(User).where(User.email == "sns@example.com"))).scalars().all()
         ident = (await s.execute(select(AuthIdentity).where(AuthIdentity.provider_uid == "ext-new"))).scalar_one()
         issued_code = (await s.scalars(select(OAuthCode))).one()
     assert len(users) == 1  # no duplicate account
@@ -524,33 +527,62 @@ async def test_callback_existing_email_links_new_provider_no_500(client, factory
 
 
 @pytest.mark.asyncio
-async def test_callback_requires_verified_email_to_link_password_account(client, factory, _mock_provider):
+async def test_password_recovery_allows_google_linking(client, factory, _mock_provider, smtp_outbox, monkeypatch):
     email = "sample@example.com"
-    async with factory.begin() as s:
-        user = User(email=email, username="sample", password_hash="test-hash")
-        s.add(user)
-        await s.flush()
-        user_id = user.id
-        s.add(AuthIdentity(user_id=user_id, provider="local", provider_uid=email))
-
+    base = "https://app.example.com"
+    monkeypatch.setenv("APP_BASE_URL", base)
     _mock_provider["userinfo"] = {"sub": "google-id", "email": email, "email_verified": True}
-    state = await _seed_state(factory, "google")
-    response = await _cb(client, "google", state)
+
+    def mail_token(path):
+        message, = smtp_outbox
+        assert str(message["To"]) == email
+        prefix = f"{base}/{path}?token="
+        token, = [word.removeprefix(prefix) for word in message.get_content().split() if word.startswith(prefix)]
+        smtp_outbox.clear()
+        return token
+
+    async def google_callback():
+        authz = await client.get("/auth/oauth/google/authorize")
+        assert authz.status_code == 302
+        state, = up.parse_qs(up.urlparse(authz.headers["location"]).query)["state"]
+        return await client.get("/auth/oauth/google/callback", params={"state": state, "code": "provider-code"})
+
+    credentials = {"identifier": email, "password": secrets.token_urlsafe()}
+    signup = await client.post("/auth/signup", json={
+        "email": email, "username": "sample", "password": credentials["password"],
+    })
+    assert signup.status_code == 201
+    user_id = signup.json()["id"]
+    previous_login = await client.post("/auth/login", json=credentials)
+    assert previous_login.status_code == 200
+    previous_refresh = previous_login.json()["refresh_token"]
+    client.cookies.clear()
+
+    verify = await client.post("/auth/email/verify", json={"token": mail_token("verify-email")})
+    assert verify.status_code == 401
+    response = await google_callback()
     assert response.status_code == 302
     assert response.headers["location"] == WHITELISTED + "?error=account_exists_unverified"
     _assert_only_browser_cookie_deleted(response)
     async with factory() as s:
         user = (await s.scalars(select(User))).one()
-        assert (user.id, user.email, user.username, user.password_hash) == (user_id, email, "sample", "test-hash")
+        assert (user.id, user.email, user.username) == (user_id, email, "sample")
         assert user.email_verified_at is None
         identity = (await s.scalars(select(AuthIdentity))).one()
         assert (identity.user_id, identity.provider, identity.provider_uid) == (user_id, "local", email)
         assert (await s.scalars(select(OAuthCode))).all() == []
-        user.email_verified_at = datetime.now(timezone.utc)
-        await s.commit()
 
-    state = await _seed_state(factory, "google")
-    confirmed = await _cb(client, "google", state)
+    request = await client.post("/auth/password/reset-request", json={"identifier": email})
+    assert request.status_code == 202
+    reset = await client.post("/auth/password/reset", json={
+        "token": mail_token("reset"), "new_password": secrets.token_urlsafe(),
+    })
+    assert reset.status_code == 204
+    assert (await client.post("/auth/login", json=credentials)).status_code == 401
+    refresh = await client.post("/auth/token/refresh", json={"refresh_token": previous_refresh})
+    assert refresh.status_code == 401
+
+    confirmed = await google_callback()
     assert confirmed.status_code == 302
     code = up.parse_qs(up.urlparse(confirmed.headers["location"]).query)["code"][0]
     async with factory() as s:

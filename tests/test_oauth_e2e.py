@@ -26,20 +26,21 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 import app.oauth.providers as providers
 from app.db import get_session, make_engine
-from app.models import AuthIdentity, User
+from app.models import AuthIdentity, OAuthCode, User
 from app.routes.oauth import BROWSER_COOKIE, router
 from app.tokens import verify_access
 from tests.test_migration import _async_test_url
 
 SUCCESS_URL = "http://localhost:5176/auth/callback"  # {OAUTH_REDIRECT_BASE}/auth/callback, whitelisted
+EMAIL = "person@example.com"
 
 # REAL per-provider userinfo payload shapes (what each provider's userinfo endpoint
 # actually returns) — the transport mock serves these so real normalization runs.
 REAL_USERINFO = {
-    "google": {"sub": "g-sub-1", "email": "e2e-google@e.com", "email_verified": True},
-    "kakao": {"id": 778899, "kakao_account": {"email": "e2e-kakao@e.com", "is_email_verified": True}},
+    "google": {"sub": "g-sub-1", "email": EMAIL, "email_verified": True},
+    "kakao": {"id": 778899, "kakao_account": {"email": EMAIL, "is_email_verified": True}},
     "naver": {"resultcode": "00", "message": "success",
-              "response": {"id": "n-id-1", "email": "e2e-naver@e.com"}},
+              "response": {"id": "n-id-1", "email": EMAIL}},
 }
 
 
@@ -116,7 +117,7 @@ async def client(factory):
 
 
 @pytest.mark.parametrize(("provider", "expected_email"), [
-    ("google", "e2e-google@e.com"), ("kakao", "e2e-kakao@e.com"), ("naver", None),
+    ("google", EMAIL), ("kakao", EMAIL), ("naver", None),
 ])
 @pytest.mark.asyncio
 async def test_oauth_full_round_trip_real_provider_shape(client, factory, provider, expected_email, monkeypatch):
@@ -168,10 +169,54 @@ async def test_oauth_full_round_trip_real_provider_shape(client, factory, provid
     assert claims["email"] == user.email == expected_email
     assert (user.email_verified_at is not None) == (expected_email is not None)
     assert identity.user_id == user.id and identity.provider == provider
-    assert identity.email == f"e2e-{provider}@e.com"
+    assert identity.email == EMAIL
     # reuse of the one-time code fails.
     reuse = await client.post("/auth/oauth/exchange", json={"code": one_time})
     assert reuse.status_code == 400
+
+
+async def _provider_callback(client, provider, monkeypatch):
+    _install_transport(monkeypatch, provider)
+    authz = await client.get(f"/auth/oauth/{provider}/authorize")
+    assert authz.status_code == 302
+    state, = up.parse_qs(up.urlparse(authz.headers["location"]).query)["state"]
+    response = await client.get(f"/auth/oauth/{provider}/callback", params={"state": state, "code": "code"})
+    assert response.status_code == 302
+    return response.headers["location"]
+
+
+@pytest.mark.parametrize("provider", ["google", "kakao"])
+async def test_legacy_naver_contact_cannot_link(client, factory, monkeypatch, provider):
+    async with factory.begin() as s:
+        legacy = User(email=EMAIL)
+        s.add(legacy)
+        await s.flush()
+        s.add(AuthIdentity(user_id=legacy.id, provider="naver", provider_uid="legacy", email=EMAIL))
+
+    location = await _provider_callback(client, provider, monkeypatch)
+    assert location == SUCCESS_URL + "?error=account_exists_unverified"
+    async with factory() as s:
+        user = (await s.scalars(select(User))).one()
+        assert (user.id, user.email, user.email_verified_at) == (legacy.id, EMAIL, None)
+        identity = (await s.scalars(select(AuthIdentity))).one()
+        assert (identity.user_id, identity.provider, identity.email) == (legacy.id, "naver", EMAIL)
+        assert (await s.scalars(select(OAuthCode))).all() == []
+
+
+@pytest.mark.parametrize(("first", "second"), [("google", "kakao"), ("kakao", "google")])
+async def test_verified_providers_link_to_same_account(client, factory, monkeypatch, first, second):
+    subjects = []
+    for provider in (first, second):
+        location = await _provider_callback(client, provider, monkeypatch)
+        code, = up.parse_qs(up.urlparse(location).query)["code"]
+        exchange = await client.post("/auth/oauth/exchange", json={"code": code})
+        assert exchange.status_code == 200
+        subjects.append(verify_access(exchange.json()["access_token"])["sub"])
+    async with factory() as s:
+        user = (await s.scalars(select(User))).one()
+        assert subjects == [str(user.id), str(user.id)]
+        assert user.email == EMAIL and user.email_verified_at is not None
+        assert set(await s.scalars(select(AuthIdentity.provider))) == {first, second}
 
 
 @pytest.mark.asyncio

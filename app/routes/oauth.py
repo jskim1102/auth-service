@@ -332,7 +332,7 @@ async def callback(
             existing = (await session.scalars(
                 select(User).where(User.email == verified_email).with_for_update()
             )).one()
-            if existing.password_hash is not None and existing.email_verified_at is None:
+            if existing.email_verified_at is None:
                 return _callback_redirect(f"{success_url}{sep}error=account_exists_unverified")
             user_id = existing.id
     else:
