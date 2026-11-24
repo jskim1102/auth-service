@@ -27,12 +27,15 @@ export default defineConfig(({ mode, command }) => {
   if (isDev && !backendPort) {
     throw new Error('BACKEND_PORT is not set in .env — refusing to guess the dev proxy target.')
   }
+  // 도메인 · 터널 주소로 들어오면 vite 가 Host 헤더를 막는다 — APP_BASE_URL 의 호스트를 허용 (RULES §5.3).
+  const appHost = env.APP_BASE_URL ? new URL(env.APP_BASE_URL).hostname : ''
   return {
     plugins: [react()],
     server: {
       host: '0.0.0.0',
       port,
       strictPort: true, // 포트 점유 시 자동 +1 점프 금지 — 할당 포트 침범 방지 (RULES §4)
+      allowedHosts: appHost ? [appHost] : [],
       proxy: isDev
         ? {
             '^/auth/(?!callback(?:$|[/?])).*': {
