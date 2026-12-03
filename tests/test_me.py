@@ -1,9 +1,4 @@
-"""phase7.ckpt1 ← F9 — GET /auth/me (Bearer-protected).
-
-Valid Bearer access token → {id, email, username, identities}. identities is the
-list of linked auth_identities providers (local + any SNS). Missing / malformed /
-invalid / expired / tampered token → 401.
-"""
+"""phase7.ckpt1 ← F9 — GET /auth/me (Bearer 보호) 검증"""
 import uuid
 
 import pytest
@@ -21,6 +16,7 @@ from tests.test_migration import _async_test_url
 
 @pytest_asyncio.fixture
 async def factory():
+    """테스트 DB에 붙는 session factory를 만드는 fixture"""
     engine = make_engine(_async_test_url())
     sf = async_sessionmaker(engine, expire_on_commit=False)
     yield sf
@@ -29,10 +25,12 @@ async def factory():
 
 @pytest_asyncio.fixture
 async def client(factory):
+    """me 라우터만 붙인 앱에 요청하는 httpx 클라이언트를 만드는 fixture"""
     app = FastAPI()
     app.include_router(router)
 
     async def _override_session():
+        """운영 get_session 대신 테스트 DB 세션을 주는 의존성 함수"""
         async with factory() as s:
             yield s
 
@@ -44,7 +42,7 @@ async def client(factory):
 
 @pytest_asyncio.fixture
 async def user_with_identities(factory):
-    """A user with two linked identities (local + google)."""
+    """로그인 수단 두 개(local + google)가 연결된 사용자를 DB에 넣어 두는 fixture"""
     async with factory() as s:
         u = User(email=f"{uuid.uuid4().hex[:10]}@e.com", username=f"u-{uuid.uuid4().hex[:8]}",
                  password_hash="x")
@@ -58,6 +56,7 @@ async def user_with_identities(factory):
 
 
 def _bearer(token):
+    """토큰으로 Authorization: Bearer header dict를 만드는 함수"""
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -88,6 +87,7 @@ async def test_me_malformed_header_401(client):
 @pytest.mark.asyncio
 async def test_me_tampered_token_401(client, user_with_identities):
     token = issue_access(user_with_identities)
+    # 서명 끝 세 글자를 바꿔 변조 → 서명 검증 실패
     tampered = token[:-3] + ("aaa" if not token.endswith("aaa") else "bbb")
     resp = await client.get("/auth/me", headers=_bearer(tampered))
     assert resp.status_code == 401

@@ -1,14 +1,4 @@
-"""Password reset routes (F7).
-
-reset-request takes {identifier} = username OR email (login-style lookup). An
-existing account WITH an email → mint a single-use, time-limited, sha256-hashed
-token + send the raw token to that email + return 202 with a MASKED hint (local
-first char + '*'×rest, full domain). An unknown identifier or an email-less SNS
-id-only account → generic 202, NO hint. This is option-(a) (user-confirmed): a
-minor account-enumeration tradeoff for UX, mitigated by the reset rate-limit
-(F12) — it supersedes the earlier byte-identical-202 strict-enum standard.
-reset (token → new argon2 password) is single-use: unused+unexpired → 204, else 400.
-"""
+"""메일로 받은 토큰으로 비밀번호를 재설정하는 라우트 (F7)"""
 import hashlib
 import os
 import secrets
@@ -23,32 +13,32 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_session
 from app.email import send_reset_email
 from app.models import PasswordReset, RefreshToken, User
-from app.refresh import _is_retryable  # canonical deadlock/serialization SQLSTATE check (#10)
+from app.refresh import _is_retryable  # deadlock·serialization SQLSTATE 판정의 기준 함수 (#10)
 from app.routes.auth_local import user_by_identifier
 from app.security.middleware import limiter, reset_limit
 from app.security.hashing import hash_password
 
 router = APIRouter(prefix="/auth/password", tags=["auth"])
 
-# Reset tokens are short-lived; env-overridable for ops, sane default otherwise.
-DEFAULT_RESET_TTL = 60 * 30  # 30 minutes
+# 재설정 토큰은 수명이 짧음, 운영에서 env로 바꿀 수 있고 기본값은 적당히
+DEFAULT_RESET_TTL = 60 * 30  # 30분
 
-# Generic 202 body when there's nothing to send to (unknown identifier, or an
-# email-less SNS id-only account). Option-(a), user-confirmed: a minor enumeration
-# tradeoff for UX, mitigated by the reset rate-limit. (#31 — supersedes the old
-# byte-identical-202 standard.)
+# 보낼 곳이 없을 때(모르는 identifier, email 없는 SNS id-only 계정)의 일반 202 body
+# option-(a), 사용자 확정: UX를 위한 작은 enumeration 감수, reset rate limit으로 완화
+# (#31 — 옛 "바이트까지 똑같은 202" 기준을 대체)
 _GENERIC_ACCEPTED = {"message": "If an account matches, a reset email has been sent."}
 
 
 def _hash(raw: str) -> str:
+    """재설정 토큰 원문을 DB 저장·조회용 sha256 hex로 바꾸는 함수 (app/refresh.py _hash와 같은 계산)"""
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def _mask_email(email: str) -> str:
-    """Mask the local part (first char + '*' per remaining char), keep the full domain.
+    """재설정 응답 힌트용으로 email의 local part를 가리는 함수"""
 
-    sample@email.com → s*****@email.com ; a@e.com → a@e.com (1-char local).
-    """
+    # 첫 글자 + 남은 글자 수만큼 '*', 도메인은 유지
+    # sample@email.com → s*****@email.com ; a@e.com → a@e.com (local part 1글자)
     local, _, domain = email.partition("@")
     if not local:
         return email
@@ -57,31 +47,36 @@ def _mask_email(email: str) -> str:
 
 
 def _reset_ttl() -> int:
+    """재설정 토큰 수명(초)을 env RESET_TTL에서 읽는 함수, 미설정 시 30분"""
     return int(os.environ.get("RESET_TTL", DEFAULT_RESET_TTL))
 
 
+# 재설정 요청 body
 class ResetRequestIn(BaseModel):
-    # identifier = username OR email (same lookup as login) — people who log in by
-    # username may not recall the signup email (#31).
+    # identifier = username 또는 email (로그인과 같은 조회) — username으로 로그인하는 사람은
+    # 가입 email을 기억 못 할 수 있음 (#31)
     identifier: str
 
 
+# 재설정 실행 body: 메일로 받은 토큰 + 새 비밀번호 (가입과 같은 8~128자)
 class ResetIn(BaseModel):
     token: str
     new_password: str = Field(min_length=8, max_length=128)
 
 
+# POST /auth/password/reset-request
 @router.post("/reset-request", status_code=status.HTTP_202_ACCEPTED)
-@limiter.limit(reset_limit)  # brute-force / spam guard (F12); request param required by slowapi
+@limiter.limit(reset_limit)  # brute-force·스팸 방어 (F12), slowapi가 request 인자를 요구
 async def reset_request(
     request: Request, body: ResetRequestIn, session: AsyncSession = Depends(get_session)
 ):
+    """username 또는 email로 비밀번호 재설정 메일을 요청하는 엔드포인트"""
     user = await session.scalar(user_by_identifier(body.identifier))
 
-    # Only a real account WITH an email gets a token + email + a masked hint. An
-    # unknown identifier or an email-less SNS id-only account → generic 202, no hint
-    # (option-a, user-confirmed). reset rate-limit mitigates the minor enum leak.
+    # 실제 계정이고 email이 있을 때만 토큰 + 메일 + 마스킹 힌트, 아니면 _GENERIC_ACCEPTED
     if user is not None and user.email:
+        # 1) 토큰 발급 → 해시만 저장 + commit
+        #    이전에 발급한 재설정 토큰은 무효화하지 않음 → 만료 전이면 여러 개가 동시에 유효
         raw_token = secrets.token_urlsafe(32)
         session.add(
             PasswordReset(
@@ -92,14 +87,19 @@ async def reset_request(
             )
         )
         await session.commit()
+        # 2) 원문 토큰을 메일로 발송 — 응답 전에 await (실패하면 500, 토큰 row는 이미 commit됨)
         await send_reset_email(user.email, raw_token)
         return {"message": f"A reset email has been sent to {_mask_email(user.email)}."}
 
     return _GENERIC_ACCEPTED
 
 
+# POST /auth/password/reset
 @router.post("/reset", status_code=status.HTTP_204_NO_CONTENT)
 async def reset(body: ResetIn, session: AsyncSession = Depends(get_session)):
+    """메일로 받은 재설정 토큰으로 새 비밀번호를 설정하는 엔드포인트"""
+
+    # 토큰 소비 문: 조건부 UPDATE ... RETURNING → 같은 토큰으로 동시에 와도 하나만 user_id를 받음
     consume = (
         update(PasswordReset)
         .where(
@@ -110,12 +110,19 @@ async def reset(body: ResetIn, session: AsyncSession = Depends(get_session)):
         .values(used=True)
         .returning(PasswordReset.user_id)
     )
-    for attempt in range(2):
+    for attempt in range(2):  # 원래 시도 + deadlock·serialization 재시도 1회
         try:
+            # session.begin(): 블록을 정상으로 빠져나가면 commit, 예외면 rollback
+            # → 아래 1)~3)이 전부 반영되거나 전부 취소됨
             async with session.begin():
+                # 1) 토큰 소비, 조건 불일치 → 400 (HTTPException으로 블록을 빠져나가며 rollback)
                 user_id = await session.scalar(consume)
                 if user_id is None:
                     raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired reset token")
+                # 2) 새 비밀번호 저장 + 이메일 인증 처리
+                #    email_verified_at = COALESCE(기존 값, email이 있으면 now())
+                #    → 재설정 링크를 연 것 = 그 메일함 소유 증명 (v1.1.1 "재설정이 인증 처리")
+                #    이 UPDATE가 users row lock을 잡음 → 진행 중인 login(FOR SHARE)과 직렬화 (auth_local.login 참고)
                 await session.execute(
                     update(User).where(User.id == user_id)
                     .values(
@@ -125,14 +132,18 @@ async def reset(body: ResetIn, session: AsyncSession = Depends(get_session)):
                         ),
                     )
                 )
+                # 3) 그 사용자의 살아 있는 refresh token 전부 revoke (재설정 뒤 세션 끊기)
                 active = (RefreshToken.user_id == user_id, RefreshToken.revoked.is_(False))
                 while True:
                     await session.execute(update(RefreshToken).where(*active).values(revoked=True))
-                    # A rotation that committed while UPDATE waited may have inserted a successor.
+                    # 이 UPDATE가 lock을 기다리는 사이 commit된 rotation이 새 토큰(successor)을 넣었을 수 있음
+                    # - READ COMMITTED에서 UPDATE는 문장 시작 시점에 보이던 row만 대상으로 함
+                    #   → 대기 중에 새로 insert된 successor는 이번 UPDATE에서 빠짐
+                    # - 그래서 새 문장으로 남은 활성 토큰을 다시 확인하고, 없을 때까지 반복
                     if await session.scalar(select(RefreshToken.id).where(*active).limit(1)) is None:
                         break
             return
         except DBAPIError as exc:
+            # 두 번째 시도의 실패이거나 재시도 불가 에러면 그대로 올림 (500)
             if attempt or not _is_retryable(exc):
                 raise
-

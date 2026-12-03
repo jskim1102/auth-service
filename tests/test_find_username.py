@@ -1,11 +1,4 @@
-"""POST /auth/username/find (아이디 찾기) — email → emails the account's username.
-
-Enumeration-safe: ALWAYS 202 with an IDENTICAL generic body whether or not an
-account with that email exists. When a user with that email AND a username exists,
-the username is delivered to that inbox — never echoed in the response. Unknown
-emails and SNS id-only accounts (username NULL) send nothing. SMTP is mocked (same
-local-app harness as the reset-request suite).
-"""
+"""POST /auth/username/find (아이디 찾기) — email을 받아 그 계정의 username을 메일로 보내는지 검증"""
 import uuid
 
 import pytest
@@ -23,7 +16,8 @@ from tests.test_migration import _async_test_url
 
 @pytest_asyncio.fixture
 async def factory():
-    # DB isolation handled centrally by the autouse _clean_db fixture (conftest).
+    """테스트 DB에 붙는 session factory를 만드는 fixture"""
+    # DB 격리는 conftest의 autouse _clean_db fixture가 한곳에서 처리
     engine = make_engine(_async_test_url())
     sf = async_sessionmaker(engine, expire_on_commit=False)
     yield sf
@@ -32,10 +26,11 @@ async def factory():
 
 @pytest.fixture
 def sent(monkeypatch):
-    """Capture username-email sends instead of hitting SMTP."""
+    """SMTP로 보내는 대신 아이디 메일 발송 호출을 기록하기 위한 fixture, 반환값: (to, username) 목록"""
     calls = []
 
     async def _fake_send(to_email, username):
+        """send_username_email 대신 호출 인자만 기록하는 가짜 함수"""
         calls.append((to_email, username))
 
     monkeypatch.setattr("app.routes.auth_find.send_username_email", _fake_send)
@@ -44,10 +39,12 @@ def sent(monkeypatch):
 
 @pytest_asyncio.fixture
 async def client(factory):
+    """auth_find 라우터만 붙인 앱에 요청하는 httpx 클라이언트를 만드는 fixture (rate limit 설정 없음)"""
     app = FastAPI()
     app.include_router(router)
 
     async def _override_session():
+        """운영 get_session 대신 테스트 DB 세션을 주는 의존성 함수"""
         async with factory() as s:
             yield s
 
@@ -59,6 +56,7 @@ async def client(factory):
 
 @pytest_asyncio.fixture
 async def existing_user(factory):
+    """email·username·비밀번호를 가진 local 사용자를 DB에 넣어 두는 fixture, 반환값: {email, username}"""
     email = f"{uuid.uuid4().hex[:12]}@e.com"
     username = f"u-{uuid.uuid4().hex[:8]}"
     async with factory() as s:
@@ -71,7 +69,7 @@ async def existing_user(factory):
 async def test_find_by_email_emails_the_username(client, existing_user, sent):
     resp = await client.post("/auth/username/find", json={"email": existing_user["email"]})
     assert resp.status_code == 202
-    # The username is delivered to the inbox, NEVER returned in the response body.
+    # username은 메일함으로만 가고, 응답 body에는 절대 안 나옴
     assert existing_user["username"] not in resp.text
     assert len(sent) == 1
     assert sent[0] == (existing_user["email"], existing_user["username"])
@@ -79,19 +77,19 @@ async def test_find_by_email_emails_the_username(client, existing_user, sent):
 
 @pytest.mark.asyncio
 async def test_unknown_email_identical_body_no_send(client, existing_user, sent):
-    # Unknown email → byte-identical generic 202 (no enumeration), nothing sent.
+    # 모르는 email → 바이트까지 같은 일반 202 (enumeration 없음), 발송 없음
     known = await client.post("/auth/username/find", json={"email": existing_user["email"]})
     unknown = await client.post(
         "/auth/username/find", json={"email": f"nobody-{uuid.uuid4().hex[:8]}@e.com"}
     )
     assert unknown.status_code == 202
-    assert unknown.json() == known.json()  # caller can't distinguish exists/not
-    assert len(sent) == 1  # only the known-email lookup sent anything
+    assert unknown.json() == known.json()  # 호출자는 존재 여부를 구분 못 함
+    assert len(sent) == 1  # 아는 email 조회만 발송
 
 
 @pytest.mark.asyncio
 async def test_email_present_but_no_username_no_send(client, factory, sent):
-    # SNS id-only account: has a (verified) email but NO username → nothing to recover.
+    # SNS id-only 계정: (검증된) email은 있지만 username 없음 → 찾아 줄 것이 없음
     email = f"{uuid.uuid4().hex[:12]}@e.com"
     async with factory() as s:
         s.add(User(email=email, username=None, password_hash=None))
@@ -103,7 +101,7 @@ async def test_email_present_but_no_username_no_send(client, factory, sent):
 
 @pytest.mark.asyncio
 async def test_username_email_body_carries_username(monkeypatch):
-    # The recovery email must contain the username and target the requested address.
+    # 복구 메일은 username을 담고, 요청한 주소로 가야 함
     import app.email as email_mod
 
     monkeypatch.setenv("SMTP_HOST", "mailhog")
@@ -115,6 +113,7 @@ async def test_username_email_body_carries_username(monkeypatch):
     captured = {}
 
     async def fake_send(message, **kwargs):
+        """aiosmtplib.send 대신 메일 본문과 수신자를 기록하는 가짜 함수"""
         captured["body"] = message.get_content()
         captured["to"] = message["To"]
 

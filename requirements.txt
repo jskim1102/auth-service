@@ -1,4 +1,4 @@
-# auth-service runtime dependencies (pinned).
+# auth-service 실행 의존성 (버전 고정)
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
 sqlalchemy==2.0.36
@@ -11,4 +11,4 @@ httpx==0.28.1
 aiosmtplib==3.0.2
 slowapi==0.1.9
 pydantic-settings==2.7.1
-email-validator==2.3.0  # pydantic EmailStr — signup/login email format validation (#29, user-requested)
+email-validator==2.3.0  # pydantic EmailStr — 가입·인증 메일 재발송 email 형식 검증 (#29, 사용자 요청), 로그인 identifier는 일반 str

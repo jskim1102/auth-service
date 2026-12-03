@@ -1,11 +1,4 @@
-"""OAuth provider registry + the HTTP boundary to each provider (F8).
-
-The registry holds the per-provider OAuth endpoints; client_id / client_secret
-are read from env (never hardcoded). exchange_code() and fetch_userinfo() are the
-ONLY functions that talk to the real provider over HTTP — tests monkeypatch them
-(no real credentials in this build), while all the surrounding logic (state, PKCE,
-provisioning, one-time code) is exercised for real.
-"""
+"""네이버·카카오·구글의 OAuth 설정과 HTTP 통신을 맡는 파일 (F8)"""
 import os
 from dataclasses import dataclass
 
@@ -15,36 +8,40 @@ SUPPORTED = ("naver", "kakao", "google")
 
 
 class ProviderError(Exception):
-    """Provider returned an error / malformed payload (incl. error-in-HTTP-200).
-
-    Callback maps this to a clean 4xx — never let it surface as a 500.
-    """
+    """provider가 에러나 잘못된 payload를 돌려줬음을 알리기 위한 예외 (HTTP 200 안의 에러 포함)"""
 
 
 @dataclass(frozen=True)
 class Provider:
-    name: str
-    authorize_url: str
-    token_url: str
-    userinfo_url: str
-    default_scope: str  # built-in scope; overridable per-deployment via {NAME}_SCOPE env
+    """provider 하나의 OAuth 설정을 담는 불변 값 객체"""
 
+    name: str
+    authorize_url: str  # 사용자를 보낼 동의(로그인) 화면
+    token_url: str  # authorization code → provider access token 교환 (서버 간 호출)
+    userinfo_url: str  # provider access token으로 프로필 조회
+    default_scope: str  # 내장 scope, 배포별로 {NAME}_SCOPE env로 덮어쓸 수 있음
+
+    # 아래 세 값은 읽을 때마다 env에서 가져옴, 없어도 앱 시작은 막지 않고 빈 문자열로 요청이 나감
     @property
     def client_id(self) -> str:
+        """provider 개발자 콘솔에서 받은 client id를 env {NAME}_CLIENT_ID에서 읽는 property, 없으면 빈 문자열("")"""
         return os.environ.get(f"{self.name.upper()}_CLIENT_ID", "")
 
     @property
     def client_secret(self) -> str:
+        """토큰 교환 때 쓰는 client secret을 env {NAME}_CLIENT_SECRET에서 읽는 property, 없으면 빈 문자열("")"""
         return os.environ.get(f"{self.name.upper()}_CLIENT_SECRET", "")
 
     @property
     def scope(self) -> str:
-        # {NAME}_SCOPE overrides the default (set "" to omit scope — e.g. Kakao
-        # pre-review can't request account_email, so default scope is empty and the
-        # authorize URL omits the param → app's default consent → user id, no email).
+        """동의 화면에서 요청할 권한 범위를 정하는 property, env {NAME}_SCOPE가 있으면 그 값, 없으면 기본값"""
+        # {NAME}_SCOPE가 기본값을 덮어씀, ""로 두면 scope 생략
+        # 예: 카카오 심사 전 앱은 account_email을 요청할 수 없음 → 기본 scope가 비어 있고
+        #   authorize URL에서 scope 파라미터를 빼면 → 앱 기본 동의 항목 사용 → 사용자 id만, email 없음
         return os.environ.get(f"{self.name.upper()}_SCOPE", self.default_scope)
 
 
+# provider 이름 → 설정, get_provider()로만 조회
 _REGISTRY = {
     "naver": Provider(
         "naver",
@@ -58,8 +55,8 @@ _REGISTRY = {
         "https://kauth.kakao.com/oauth/authorize",
         "https://kauth.kakao.com/oauth/token",
         "https://kapi.kakao.com/v2/user/me",
-        # Empty by default: pre-review apps can't request account_email (→ invalid_scope
-        # at authorize). Set KAKAO_SCOPE=account_email after Kakao business-app review.
+        # 기본은 비어 있음: 심사 전 앱이 account_email을 요청하면 authorize에서 invalid_scope
+        # 카카오 비즈 앱 심사 후 KAKAO_SCOPE=account_email로 설정
         default_scope="",
     ),
     "google": Provider(
@@ -73,14 +70,17 @@ _REGISTRY = {
 
 
 def get_provider(name: str) -> Provider | None:
+    """URL 경로의 provider 이름으로 설정을 찾는 함수, 지원하지 않는 이름이면 None"""
     return _REGISTRY.get(name)
 
 
 async def exchange_code(provider: Provider, code: str, code_verifier: str, redirect_uri: str) -> dict:
-    """Exchange an authorization code (+ PKCE verifier) for the provider token set.
+    """callback으로 받은 authorization code를 provider 토큰으로 바꾸기 위한 함수"""
 
-    Real HTTP — mocked in tests. Returns the provider's raw token JSON.
-    """
+    # 서버 → provider로 직접 POST (브라우저를 거치지 않는 back-channel)
+    # - client_secret과 code_verifier를 함께 보냄 → code만 훔친 쪽은 교환 불가
+    # - redirect_uri는 authorize 때와 같아야 함 (OAuth 규칙)
+    # 이 함수와 fetch_userinfo만 provider와 통신 → 테스트는 이 HTTP 경계만 mock
     async with httpx.AsyncClient(timeout=10) as client:
         try:
             resp = await client.post(
@@ -103,12 +103,7 @@ async def exchange_code(provider: Provider, code: str, code_verifier: str, redir
 
 
 async def fetch_userinfo(provider: Provider, access_token: str) -> dict:
-    """Fetch + NORMALIZE the provider profile to {provider_uid, email, email_verified}.
-
-    Each provider returns a different shape; the callback only ever sees the
-    normalized form. Real HTTP — tests mock only the transport and feed REAL
-    provider-shaped payloads so this normalization actually runs.
-    """
+    """provider access token으로 사용자 프로필을 가져와 공통 형식으로 바꾸는 함수"""
     async with httpx.AsyncClient(timeout=10) as client:
         try:
             resp = await client.get(
@@ -124,28 +119,26 @@ async def fetch_userinfo(provider: Provider, access_token: str) -> dict:
     return _normalize_userinfo(provider.name, data)
 
 
-# Truthy values a provider may send for "email verified". Explicit set, NOT bool():
-# bool("false") == True would let a string "false" pass the verified-email trust gate.
+# provider가 "이메일 검증됨"으로 보낼 수 있는 참 값들, bool()이 아니라 명시적 집합으로 판단
+# 이유: bool("false") == True → 문자열 "false"가 검증된 이메일 관문을 통과해 버림
 _VERIFIED_TRUE = {True, "true", "True", "TRUE", 1, "1"}
 
 
 def _is_verified(value) -> bool:
+    """provider의 email 검증 값이 명시적 참 값인지 판정하는 함수 (계정 합치기 관문이라 엄격하게)"""
     return value in _VERIFIED_TRUE
 
 
 def _naver_username_hint(response: dict, email: object) -> str | None:
-    """Return the best human-facing username Naver makes available.
+    """네이버 프로필에서 아이디 후보를 고르기 위한 함수, 쓸 값이 없으면 None"""
 
-    Naver does not expose the member's login id directly. When the consented
-    contact email is the member's @naver.com address, its local part is the
-    closest recoverable id. Otherwise keep a consented nickname/name so an
-    OAuth-only account does not degrade to an internal numeric user id.
-    """
-
+    # 네이버는 로그인 아이디를 직접 주지 않음 → @naver.com email의 local part가 실제 아이디에 가장 가까움
     if isinstance(email, str):
         local, separator, domain = email.strip().rpartition("@")
         if separator and local and domain.lower() == "naver.com":
             return local
+
+    # 아니면 nickname → name 순 → SNS 전용 계정이 내부 숫자 id로만 남지 않게
     for key in ("nickname", "name"):
         value = response.get(key)
         if isinstance(value, str) and value.strip():
@@ -154,15 +147,12 @@ def _naver_username_hint(response: dict, email: object) -> str | None:
 
 
 def _normalize_userinfo(provider_name: str, data: dict) -> dict:
-    """Map each provider's raw userinfo shape → {provider_uid, email, email_verified}.
+    """provider별 원본 userinfo를 {provider_uid, email, email_verified, ...}로 바꾸는 함수"""
 
-    Providers can return an error/empty payload with HTTP 200 (notably Naver:
-    {resultcode!="00", no response}). A missing provider uid raises ProviderError
-    so the callback maps it to a clean 4xx — never an unguarded subscript KeyError
-    (→500). email_verified uses explicit truthiness (a security gate, see _is_verified).
-    """
+    # provider가 HTTP 200으로 에러·빈 payload를 줄 수 있음 → uid가 없으면 ProviderError (callback이 400으로 처리)
+    #   검사 없이 dict에 접근하면 KeyError → 500이 됨
     if provider_name == "google":
-        # Google OIDC userinfo: {sub, email, email_verified, ...}
+        # 구글 OIDC userinfo: {sub, email, email_verified, ...}
         uid = data.get("sub")
         if not uid:
             raise ProviderError("google userinfo missing sub")
@@ -172,7 +162,7 @@ def _normalize_userinfo(provider_name: str, data: dict) -> dict:
             "email_verified": _is_verified(data.get("email_verified")),
         }
     if provider_name == "kakao":
-        # Kakao: {id, kakao_account: {email, is_email_verified, ...}}
+        # 카카오: {id, kakao_account: {email, is_email_verified, profile: {nickname}, ...}}
         uid = data.get("id")
         if not uid:
             raise ProviderError("kakao userinfo missing id")
@@ -182,13 +172,13 @@ def _normalize_userinfo(provider_name: str, data: dict) -> dict:
             "provider_uid": str(uid),
             "email": account.get("email"),
             "email_verified": _is_verified(account.get("is_email_verified")),
-            # Present only when the app's profile_nickname consent item is on
-            # (KAKAO_SCOPE=profile_nickname); used to backfill users.username.
+            # 앱의 profile_nickname 동의 항목이 켜져 있을 때만 있음 (KAKAO_SCOPE=profile_nickname)
+            # users.username을 채우는 데 사용
             "nickname": profile.get("nickname") or None,
         }
     if provider_name == "naver":
-        # Naver wraps the profile in {response:{id,email,...}} on success, but auth
-        # fail/cancel returns HTTP 200 + {resultcode!="00", message, NO response}.
+        # 네이버: 성공 시 {response:{id,email,...}}로 감싸서 줌
+        # 인증 실패·취소 시엔 HTTP 200 + {resultcode!="00", message, response 없음}
         if data.get("resultcode") not in (None, "00"):
             raise ProviderError(f"naver auth failed: {data.get('message') or data.get('resultcode')}")
         response = data.get("response") or {}
@@ -199,7 +189,9 @@ def _normalize_userinfo(provider_name: str, data: dict) -> dict:
         return {
             "provider_uid": str(uid),
             "email": email,
-            "email_verified": False,  # Naver exposes an editable contact address.
+            # 네이버는 사용자가 바꿀 수 있는 연락처 이메일을 줌 → 소유 검증 안 된 값으로 취급
+            # → 네이버 이메일은 계정 찾기·합치기·users.email에 절대 안 쓰임
+            "email_verified": False,
             "username_hint": _naver_username_hint(response, email),
         }
     raise ValueError(f"unknown provider for userinfo normalization: {provider_name}")

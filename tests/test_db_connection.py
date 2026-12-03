@@ -1,8 +1,4 @@
-"""phase3.ckpt0 #17 — async db session reaches the live postgres.
-
-The host-run suite uses TEST_DATABASE_URL (localhost:POSTGRES_PORT) directly —
-it is test infrastructure, never part of the app's prod Settings (option A).
-"""
+"""phase3.ckpt0 #17 — async DB 세션이 실제 postgres에 닿는지 검증 (SELECT 1)"""
 import os
 
 import pytest
@@ -12,6 +8,7 @@ from app.db import make_engine, make_session_factory
 
 
 def _test_db_url() -> str:
+    """테스트 DB 주소를 가져오기 위한 함수, 없으면 skip"""
     url = os.getenv("TEST_DATABASE_URL")
     if not url:
         pytest.skip("TEST_DATABASE_URL not set")

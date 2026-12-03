@@ -1,8 +1,4 @@
-"""phase8.ckpt2 ← F12 — ASGI app assembly.
-
-app/main.py mounts EVERY documented router and applies the phase8.ckpt1 security
-middleware. Asserts each documented route path is registered on the app.
-"""
+"""phase8.ckpt2 ← F12 — ASGI app 조립 검증"""
 from app.main import app
 
 EXPECTED_ROUTES = {
@@ -32,7 +28,7 @@ def test_all_documented_routes_registered():
 
 
 def test_security_middleware_applied():
-    # CORS middleware + the slowapi limiter must be wired by app assembly.
+    # app 조립 단계에서 CORS 미들웨어 + slowapi limiter가 연결돼 있어야 함
     mw_classes = {m.cls.__name__ for m in app.user_middleware}
     assert "CORSMiddleware" in mw_classes
     assert getattr(app.state, "limiter", None) is not None

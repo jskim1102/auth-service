@@ -1,14 +1,4 @@
-"""phase5.ckpt1 #11 — POST /auth/password/reset-request (F7, no enumeration).
-
-Always returns 202 with an IDENTICAL body whether or not the account exists
-(account-enumeration defense). On an existing account it stores a single-use,
-time-limited, hashed token in password_resets and sends the reset email; on a
-non-existing account it stores nothing and sends nothing — but the response is
-byte-identical so the caller can't tell the difference.
-
-SMTP is mocked (app.email.send_reset_email) — live MailHog delivery is verified
-in the phase8.ckpt3 compose smoke. Same local-app harness as phase4 tests.
-"""
+"""phase5.ckpt1 #11 — POST /auth/password/reset-request 검증 (F7)"""
 import uuid
 
 import pytest
@@ -27,7 +17,8 @@ from tests.test_migration import _async_test_url
 
 @pytest_asyncio.fixture
 async def factory():
-    # DB isolation is handled centrally by the autouse _clean_db fixture (conftest).
+    """테스트 DB에 붙는 session factory를 만드는 fixture"""
+    # DB 격리는 conftest의 autouse _clean_db fixture가 한곳에서 처리
     engine = make_engine(_async_test_url())
     sf = async_sessionmaker(engine, expire_on_commit=False)
     yield sf
@@ -36,10 +27,11 @@ async def factory():
 
 @pytest.fixture
 def sent(monkeypatch):
-    """Capture reset-email sends instead of hitting SMTP."""
+    """SMTP로 보내는 대신 재설정 메일 발송 호출을 기록하기 위한 fixture, 반환값: (to, token) 목록"""
     calls = []
 
     async def _fake_send(to_email, token):
+        """send_reset_email 대신 호출 인자만 기록하는 가짜 함수"""
         calls.append((to_email, token))
 
     monkeypatch.setattr("app.routes.auth_reset.send_reset_email", _fake_send)
@@ -48,10 +40,12 @@ def sent(monkeypatch):
 
 @pytest_asyncio.fixture
 async def client(factory):
+    """auth_reset 라우터만 붙인 앱에 요청하는 httpx 클라이언트를 만드는 fixture"""
     app = FastAPI()
     app.include_router(router)
 
     async def _override_session():
+        """운영 get_session 대신 테스트 DB 세션을 주는 의존성 함수"""
         async with factory() as s:
             yield s
 
@@ -63,6 +57,7 @@ async def client(factory):
 
 @pytest_asyncio.fixture
 async def existing_user(factory):
+    """email·username·비밀번호를 가진 local 사용자를 DB에 넣어 두는 fixture, 반환값: {email, username}"""
     email = f"{uuid.uuid4().hex[:12]}@e.com"
     username = f"u-{uuid.uuid4().hex[:8]}"
     async with factory() as s:
@@ -73,7 +68,7 @@ async def existing_user(factory):
 
 @pytest.mark.asyncio
 async def test_reset_by_email_sends_and_hints(client, factory, existing_user, sent):
-    # Lookup by EMAIL → token stored, email sent, 202 with a masked hint (#31).
+    # email로 조회 → 토큰 저장, 메일 발송, 202 + 마스킹 힌트 (#31)
     resp = await client.post(
         "/auth/password/reset-request", json={"identifier": existing_user["email"]}
     )
@@ -86,12 +81,12 @@ async def test_reset_by_email_sends_and_hints(client, factory, existing_user, se
     assert len(sent) == 1
     sent_email, raw_token = sent[0]
     assert sent_email == existing_user["email"]
-    assert row.token_hash != raw_token  # stored hashed, not plaintext
+    assert row.token_hash != raw_token  # 원문이 아니라 해시로 저장
 
 
 @pytest.mark.asyncio
 async def test_reset_by_username_sends_and_hints(client, factory, existing_user, sent):
-    # Lookup by USERNAME (the #31 point — user logs in by id, forgot the email).
+    # username으로 조회 (#31의 요점 — 아이디로 로그인하는 사용자가 email을 잊은 경우)
     resp = await client.post(
         "/auth/password/reset-request", json={"identifier": existing_user["username"]}
     )
@@ -101,6 +96,7 @@ async def test_reset_by_username_sends_and_hints(client, factory, existing_user,
 
 
 async def test_email_reset_uses_only_email_owner(client, factory, existing_user, sent):
+    """'@'가 든 identifier는 email 주인에게만 토큰이 가는지 확인 (같은 문자열의 username을 가진 다른 사용자 무시)"""
     email = existing_user["email"]
     async with factory.begin() as s:
         owner_id = await s.scalar(select(User.id).where(User.email == email))
@@ -115,21 +111,21 @@ async def test_email_reset_uses_only_email_owner(client, factory, existing_user,
 
 @pytest.mark.asyncio
 async def test_mask_email_format():
-    # Rule: first char + one '*' per remaining local char, full domain. The local
-    # "sample" is 6 chars → 1 + 5 stars.
+    # 규칙: 첫 글자 + 남은 local 글자마다 '*' 하나, 도메인은 그대로
+    # local "sample"은 6글자 → 1 + 별 5개
     assert _mask_email("sample@email.com") == "s" + "*" * 5 + "@email.com"
-    assert _mask_email("a@e.com") == "a@e.com"  # 1-char local unchanged
+    assert _mask_email("a@e.com") == "a@e.com"  # local 1글자는 그대로
     assert _mask_email("ab@x.io") == "a*@x.io"
 
 
 @pytest.mark.asyncio
 async def test_unknown_identifier_generic_202_no_hint(client, factory, sent):
-    # option-a: unknown identifier → generic 202, NO hint, no token, no send.
+    # option-a: 모르는 identifier → 일반 202, 힌트·토큰·발송 없음
     resp = await client.post(
         "/auth/password/reset-request", json={"identifier": f"nobody-{uuid.uuid4().hex[:8]}"}
     )
     assert resp.status_code == 202
-    assert "@" not in resp.json()["message"]  # no masked email leaked
+    assert "@" not in resp.json()["message"]  # 마스킹 email 노출 없음
     async with factory() as s:
         rows = (await s.execute(select(PasswordReset))).scalars().all()
     assert rows == [] and sent == []
@@ -137,7 +133,7 @@ async def test_unknown_identifier_generic_202_no_hint(client, factory, sent):
 
 @pytest.mark.asyncio
 async def test_sns_id_only_account_no_email_generic_202_no_hint(client, factory, sent):
-    # option-a: an account with NO email (SNS id-only) → generic 202, no hint, no send.
+    # option-a: email 없는 계정(SNS id-only) → 일반 202, 힌트·발송 없음
     username = f"sns-{uuid.uuid4().hex[:8]}"
     async with factory() as s:
         s.add(User(email=None, username=username, password_hash=None))
@@ -150,11 +146,11 @@ async def test_sns_id_only_account_no_email_generic_202_no_hint(client, factory,
     assert rows == [] and sent == []
 
 
-# --- #30: app.email.send_reset_email SMTP auth/STARTTLS via env -----------------
+# --- #30: app.email.send_reset_email의 SMTP 인증·STARTTLS를 env로 제어 -----------------
 @pytest.mark.asyncio
 async def test_email_mailhog_default_no_auth_no_tls(monkeypatch):
-    # Default (no SMTP_USER/PASSWORD, STARTTLS off) → MailHog path: no auth kwargs,
-    # start_tls False. The aiosmtplib.send transport is mocked to capture kwargs.
+    # 기본값(SMTP_USER/PASSWORD 없음, STARTTLS off) → MailHog 경로: 인증 인자 없음, start_tls False
+    # aiosmtplib.send 전송을 mock해서 인자를 기록
     import app.email as email_mod
 
     monkeypatch.setenv("SMTP_HOST", "mailhog")
@@ -168,6 +164,7 @@ async def test_email_mailhog_default_no_auth_no_tls(monkeypatch):
     captured = {}
 
     async def fake_send(message, **kwargs):
+        """aiosmtplib.send 대신 전송 인자(kwargs)를 기록하는 가짜 함수"""
         captured.update(kwargs)
 
     monkeypatch.setattr(email_mod.aiosmtplib, "send", fake_send)
@@ -179,8 +176,8 @@ async def test_email_mailhog_default_no_auth_no_tls(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_email_body_contains_clickable_reset_link(monkeypatch):
-    # #32: the email body must carry a clickable {APP_BASE_URL}/reset?token=<t> link
-    # (the SPA /reset page prefills the token) — not just the raw token.
+    # #32: 메일 본문에 클릭 가능한 {APP_BASE_URL}/reset?token=<t> 링크가 있어야 함
+    # (SPA /reset 화면이 토큰을 미리 채움) — 토큰 원문만 있으면 안 됨
     import app.email as email_mod
 
     monkeypatch.setenv("SMTP_HOST", "mailhog")
@@ -193,19 +190,19 @@ async def test_email_body_contains_clickable_reset_link(monkeypatch):
     sent_message = {}
 
     async def fake_send(message, **kwargs):
+        """aiosmtplib.send 대신 메일 본문을 기록하는 가짜 함수"""
         sent_message["body"] = message.get_content()
 
     monkeypatch.setattr(email_mod.aiosmtplib, "send", fake_send)
     await email_mod.send_reset_email("u@e.com", "TOK123")
     body = sent_message["body"]
     assert "https://app.example.com/reset?token=TOK123" in body
-    assert "TOK123" in body  # raw token still present as a fallback
+    assert "TOK123" in body  # 직접 입력용 토큰 원문도 여전히 있음
 
 
 @pytest.mark.asyncio
 async def test_email_real_smtp_passes_auth_and_starttls(monkeypatch):
-    # Gmail-style: SMTP_USER/PASSWORD set + STARTTLS true → send gets username,
-    # password, start_tls=True.
+    # Gmail 방식: SMTP_USER/PASSWORD 설정 + STARTTLS true → send에 username·password·start_tls=True 전달
     import app.email as email_mod
 
     monkeypatch.setenv("SMTP_HOST", "smtp.gmail.com")
@@ -219,6 +216,7 @@ async def test_email_real_smtp_passes_auth_and_starttls(monkeypatch):
     captured = {}
 
     async def fake_send(message, **kwargs):
+        """aiosmtplib.send 대신 전송 인자(kwargs)를 기록하는 가짜 함수"""
         captured.update(kwargs)
 
     monkeypatch.setattr(email_mod.aiosmtplib, "send", fake_send)
