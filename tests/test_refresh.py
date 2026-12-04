@@ -1,10 +1,4 @@
-"""phase3.ckpt2 #21 — refresh token rotation + reuse-detection (F4, security core).
-
-Tokens are stored only as sha256 hashes (never plaintext). Rotation revokes the
-old row and issues a new one in the same chain. Reusing a revoked token is treated
-as theft: the WHOLE chain is revoked and the operation raises. A different chain
-(another device) is left untouched — precise isolation (CTO option A).
-"""
+"""phase3.ckpt2 #21 — refresh token rotation + reuse detection 검증 (F4, 보안 핵심)"""
 import asyncio
 import hashlib
 import uuid
@@ -22,9 +16,10 @@ from tests.test_migration import _async_test_url
 
 @pytest_asyncio.fixture
 async def factory():
-    # Expose the session factory so the concurrency test can give each parallel
-    # task its OWN session (async sessions are not safe to share across tasks).
-    # DB isolation is handled centrally by the autouse _clean_db fixture (conftest).
+    """테스트 DB에 붙는 session factory를 만드는 fixture"""
+    # session factory를 노출 → 동시성 테스트에서 병렬 task마다 자기 세션을 줄 수 있음
+    # (async 세션은 task 간에 공유하면 안전하지 않음)
+    # DB 격리는 conftest의 autouse _clean_db fixture가 한곳에서 처리
     engine = make_engine(_async_test_url())
     sf = async_sessionmaker(engine, expire_on_commit=False)
     yield sf
@@ -33,13 +28,15 @@ async def factory():
 
 @pytest_asyncio.fixture
 async def session(factory):
+    """테스트 하나 동안 쓸 세션 하나를 열어 주는 fixture"""
     async with factory() as s:
         yield s
 
 
 @pytest_asyncio.fixture
 async def user(session):
-    # Unique email per test run so the users.email unique constraint never collides.
+    """refresh 발급 대상이 될 사용자 하나를 DB에 넣어 두는 fixture"""
+    # 실행마다 고유 email → users.email unique 제약과 충돌하지 않음
     u = User(email=f"u-{uuid.uuid4().hex[:12]}@e.com")
     session.add(u)
     await session.commit()
@@ -48,6 +45,7 @@ async def user(session):
 
 
 async def _row_for(session, raw_token):
+    """토큰 원문을 해시해 refresh_tokens row를 조회하기 위한 함수, 없으면 None"""
     h = hashlib.sha256(raw_token.encode()).hexdigest()
     return (
         await session.execute(select(RefreshToken).where(RefreshToken.token_hash == h))
@@ -57,7 +55,7 @@ async def _row_for(session, raw_token):
 @pytest.mark.asyncio
 async def test_issue_stores_sha256_not_plaintext(session, user):
     raw = await issue_refresh(session, user.id)
-    # Plaintext must never appear in the DB; only its sha256 hash.
+    # 원문은 DB에 절대 없어야 함, sha256 해시만
     row = await _row_for(session, raw)
     assert row is not None
     assert row.token_hash == hashlib.sha256(raw.encode()).hexdigest()
@@ -75,9 +73,9 @@ async def test_rotate_revokes_old_issues_new_same_chain(session, user):
     raw2 = await rotate_refresh(session, raw1)
     row1b = await _row_for(session, raw1)
     row2 = await _row_for(session, raw2)
-    assert row1b.revoked is True            # old revoked
-    assert row2.revoked is False            # new active
-    assert row2.chain_id == row1.chain_id   # same rotation family
+    assert row1b.revoked is True            # 이전 토큰 revoke
+    assert row2.revoked is False            # 새 토큰 유효
+    assert row2.chain_id == row1.chain_id   # 같은 rotation family
     assert raw2 != raw1
 
 
@@ -85,11 +83,11 @@ async def test_rotate_revokes_old_issues_new_same_chain(session, user):
 async def test_reuse_of_revoked_revokes_whole_chain_and_raises(session, user):
     raw1 = await issue_refresh(session, user.id)
     chain_id = (await _row_for(session, raw1)).chain_id
-    raw2 = await rotate_refresh(session, raw1)   # raw1 now revoked, raw2 active
-    # Attacker replays the already-revoked raw1 → theft response.
+    raw2 = await rotate_refresh(session, raw1)   # raw1은 revoke, raw2는 유효
+    # 공격자가 이미 revoke된 raw1을 재사용 → 탈취 대응
     with pytest.raises(RefreshError):
         await rotate_refresh(session, raw1)
-    # Entire chain (including the still-active raw2) must now be revoked.
+    # chain 전체(아직 유효하던 raw2 포함)가 revoke돼야 함
     rows = (
         await session.execute(
             select(RefreshToken).where(RefreshToken.chain_id == chain_id)
@@ -100,47 +98,38 @@ async def test_reuse_of_revoked_revokes_whole_chain_and_raises(session, user):
 
 @pytest.mark.asyncio
 async def test_reuse_does_not_touch_other_chain(session, user):
-    # Two independent logins = two chains. Compromising one must not revoke the other.
+    # 독립된 로그인 두 번 = chain 두 개, 하나가 탈취돼도 다른 하나는 revoke되면 안 됨
     raw_a1 = await issue_refresh(session, user.id)
     raw_b1 = await issue_refresh(session, user.id)
     chain_b = (await _row_for(session, raw_b1)).chain_id
     await rotate_refresh(session, raw_a1)
     with pytest.raises(RefreshError):
-        await rotate_refresh(session, raw_a1)   # reuse on chain A
+        await rotate_refresh(session, raw_a1)   # chain A에서 재사용
     rows_b = (
         await session.execute(
             select(RefreshToken).where(RefreshToken.chain_id == chain_b)
         )
     ).scalars().all()
-    assert all(not r.revoked for r in rows_b)   # chain B untouched
+    assert all(not r.revoked for r in rows_b)   # chain B는 그대로
 
 
 @pytest.mark.asyncio
 async def test_rotate_expired_token_raises(session, user):
-    raw = await issue_refresh(session, user.id, ttl_seconds=-1)  # already expired
+    raw = await issue_refresh(session, user.id, ttl_seconds=-1)  # 이미 만료
     with pytest.raises(RefreshError):
         await rotate_refresh(session, raw)
 
 
 @pytest.mark.asyncio
 async def test_concurrent_rotation_no_valid_children_explosion(factory, user):
-    """Regression for the reviewer's TOCTOU race: N concurrent rotations of ONE
-    valid token must NOT mint multiple valid children from a single parent.
-
-    The atomic conditional UPDATE lets exactly one caller win; the losers see the
-    parent already revoked and trigger the theft path (chain burn). Post-fix
-    invariant: after ANY concurrent replay that raises RefreshError, ZERO active
-    tokens remain in the chain. The atomic parent-revoke + successor-insert forces
-    the loser's UPDATE to block on the winner's row lock; when the winner commits
-    (successor included), the loser re-evaluates → 0 rows → reuse path burns the
-    whole chain, revoking the winner's just-committed successor too. Net: 0 active.
-    """
+    """TOCTOU 회귀 — 토큰 하나를 동시에 rotation해도 유효한 자식 토큰이 여러 개 생기지 않는지 확인"""
     async with factory() as s0:
         raw = await issue_refresh(s0, user.id)
         chain_id = (await _row_for(s0, raw)).chain_id
 
     async def rotate_once():
-        # Each concurrent task gets its OWN session (async sessions aren't shareable).
+        """같은 토큰으로 rotation을 한 번 시도하고 결과(새 토큰 또는 RefreshError)를 돌려주는 함수"""
+        # 동시 task마다 자기 세션 (async 세션은 공유 불가)
         async with factory() as s:
             try:
                 return await rotate_refresh(s, raw)
@@ -149,7 +138,7 @@ async def test_concurrent_rotation_no_valid_children_explosion(factory, user):
 
     results = await asyncio.gather(*[rotate_once() for _ in range(8)])
 
-    # (b) reuse-detection must have fired at least once under the concurrent storm.
+    # (b) 동시 요청 폭주에서 reuse detection이 최소 한 번은 작동해야 함
     assert any(isinstance(r, RefreshError) for r in results)
 
     parent_hash = hashlib.sha256(raw.encode()).hexdigest()
@@ -159,36 +148,25 @@ async def test_concurrent_rotation_no_valid_children_explosion(factory, user):
         ).scalars().all()
         active = [r for r in chain_rows if not r.revoked]
         active_children = [r for r in active if r.token_hash != parent_hash]
-        # (a) NO valid-children explosion — the original 8-valid-children defect.
-        # Post-fix invariant: the concurrent replay burns the chain, so the winner's
-        # successor is revoked too — ZERO active children survive.
+        # (a) 유효한 자식이 여럿 생기지 않음 — 원래 결함은 유효한 자식 8개
+        # 수정 후 불변식: 동시 재사용이 chain을 revoke → 이긴 쪽 후속 토큰도 revoke — 유효한 자식 0개
+        #   진 쪽 UPDATE는 이긴 쪽의 row lock에서 대기 → commit 뒤 조건 재평가 → 0 row → 재사용 경로
         assert len(active_children) == 0
-        # (c) ZERO active tokens remain in the whole chain after the burn.
+        # (c) chain revoke 뒤 chain 전체에 유효 토큰 0개
         assert len(active) == 0
 
 
 @pytest.mark.asyncio
 async def test_issue_refresh_commit_false_defers_persistence(factory, user):
-    """Deterministic witness for the rotate-atomicity fix's mechanism (report #3).
+    """commit=False면 호출자가 commit하기 전까지 새 row가 다른 연결에서 안 보이는지 확인 (report #3)"""
 
-    The fix fuses the parent-revoke and successor-insert into ONE transaction by
-    giving issue_refresh a ``commit=False`` mode: the successor is flushed but NOT
-    committed until rotate_refresh commits both together, so no other transaction
-    can ever observe a committed successor without the committed parent-revoke.
-    This pins that contract — with commit=False the new row is invisible to a
-    SEPARATE connection (its own postgres backend) until the caller commits.
-
-    Unlike test_concurrent_rotation_* (a weak in-process witness — cooperative
-    asyncio always burns the successor, so it passes even on the buggy code), this
-    is a hard RED→GREEN gate: pre-fix issue_refresh had no ``commit`` kwarg, so the
-    call raises TypeError.
-    """
+    # 위 동시 rotation 테스트는 버그 코드에서도 통과할 수 있음 → 이 테스트가 원자성을 확실하게 검사
     async with factory() as writer:
         raw = await issue_refresh(writer, user.id, commit=False)
-        # Not committed yet → a separate connection (own backend) cannot see it.
+        # 아직 commit 전 → 별도 연결(자기 backend)에서는 안 보임
         async with factory() as reader:
             assert await _row_for(reader, raw) is None
         await writer.commit()
-    # After the caller commits, the successor is visible everywhere.
+    # 호출자가 commit한 뒤에는 어디서나 보임
     async with factory() as reader:
         assert await _row_for(reader, raw) is not None

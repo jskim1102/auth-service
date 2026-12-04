@@ -1,11 +1,4 @@
-"""phase4.ckpt2 #2 — POST /auth/login (F3).
-
-identifier = username OR email, argon2-verified. On success returns
-{access_token, refresh_token} in the body AND sets the SAME refresh as an
-httpOnly cookie (both channels, user-confirmed). Bad creds → 401.
-
-Same local-app harness as test_signup (get_session → TEST_DATABASE_URL).
-"""
+"""phase4.ckpt2 #2 — POST /auth/login 검증 (F3)"""
 import secrets
 import uuid
 
@@ -25,7 +18,8 @@ from tests.test_migration import _async_test_url
 
 @pytest_asyncio.fixture
 async def factory():
-    # DB isolation is handled centrally by the autouse _clean_db fixture (conftest).
+    """테스트 DB에 붙는 session factory를 만드는 fixture"""
+    # DB 격리는 conftest의 autouse _clean_db fixture가 한곳에서 처리
     engine = make_engine(_async_test_url())
     sf = async_sessionmaker(engine, expire_on_commit=False)
     yield sf
@@ -34,10 +28,12 @@ async def factory():
 
 @pytest_asyncio.fixture
 async def client(factory):
+    """auth_local 라우터만 붙인 앱에 요청하는 httpx 클라이언트를 만드는 fixture"""
     app = FastAPI()
     app.include_router(router)
 
     async def _override_session():
+        """운영 get_session 대신 테스트 DB 세션을 주는 의존성 함수"""
         async with factory() as s:
             yield s
 
@@ -49,7 +45,7 @@ async def client(factory):
 
 @pytest_asyncio.fixture
 async def seeded_user(factory):
-    """Insert a local user with a known argon2 password directly."""
+    """비밀번호를 아는 local 사용자를 DB에 직접 넣어 두는 fixture, 반환값: {username, email, password}"""
     tag = uuid.uuid4().hex[:12]
     username = f"user-{tag}"
     email = f"{tag}@e.com"
@@ -84,8 +80,11 @@ async def test_login_by_email_returns_tokens(client, seeded_user):
 
 
 async def test_email_login_uses_only_email_owner(client, factory, seeded_user):
+    """'@'가 든 identifier는 email 컬럼으로만 조회되는지 확인"""
     email = seeded_user["email"]
     other_password = secrets.token_urlsafe()
+
+    # 다른 사용자의 username이 같은 문자열인 경우 (옛 '@' 허용 시절 데이터)
     async with factory.begin() as s:
         s.add(User(username=email, email="legacy@example.com", password_hash=hash_password(other_password)))
 
@@ -104,7 +103,7 @@ async def test_login_sets_httponly_refresh_cookie_equal_to_body(client, seeded_u
     )
     assert resp.status_code == 200
     body_refresh = resp.json()["refresh_token"]
-    # Cookie must be set, httpOnly, and carry the SAME value as the body refresh.
+    # 쿠키가 설정되고, httpOnly이고, body의 refresh와 같은 값이어야 함
     set_cookie = resp.headers.get("set-cookie", "")
     assert "httponly" in set_cookie.lower()
     assert resp.cookies.get("refresh_token") == body_refresh
@@ -112,7 +111,7 @@ async def test_login_sets_httponly_refresh_cookie_equal_to_body(client, seeded_u
 
 @pytest.mark.asyncio
 async def test_login_refresh_cookie_secure_flag(client, seeded_user, monkeypatch):
-    # #28 P1: COOKIE_SECURE=true → the refresh cookie carries Secure.
+    # #28 P1: COOKIE_SECURE=true → refresh 쿠키에 Secure
     monkeypatch.setenv("COOKIE_SECURE", "true")
     resp = await client.post(
         "/auth/login",
@@ -123,7 +122,7 @@ async def test_login_refresh_cookie_secure_flag(client, seeded_user, monkeypatch
 
 @pytest.mark.asyncio
 async def test_login_refresh_cookie_secure_off_for_local_http(client, seeded_user, monkeypatch):
-    # COOKIE_SECURE=false (local http dev) → Secure omitted.
+    # COOKIE_SECURE=false (로컬 http 개발) → Secure 생략
     monkeypatch.setenv("COOKIE_SECURE", "false")
     resp = await client.post(
         "/auth/login",

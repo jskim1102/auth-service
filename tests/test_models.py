@@ -1,14 +1,10 @@
-"""phase3.ckpt1 #18 — the four SQLAlchemy models and their constraints (F1).
-
-users/auth_identities/refresh_tokens/password_resets. SNS-only users keep
-username + password_hash NULL (zero-friction). refresh_tokens carries chain_id
-(CTO-approved option A) so reuse-detection can revoke a whole rotation family.
-"""
+"""phase3.ckpt1 #18 — 처음 만든 SQLAlchemy 모델 4개와 제약 조건 검증 (F1)"""
 from app.db import Base
 from app.models import AuthIdentity, PasswordReset, RefreshToken, User
 
 
 def _col(model, name):
+    """모델 테이블에서 이름으로 컬럼 정의를 꺼내기 위한 함수"""
     return model.__table__.columns[name]
 
 
@@ -18,12 +14,12 @@ def test_all_four_tables_registered():
 
 
 def test_user_nullability_and_unique():
-    # SNS-only / id-only provisioning: username, password_hash, AND email are all
-    # nullable (#26 — Kakao pre-email-review / Apple Hide-My-Email have no email).
+    # SNS 전용 / id-only 가입: username, password_hash, email 모두 NULL 허용
+    # (#26 — 이메일 심사 전 카카오 / Apple Hide-My-Email은 email이 없음)
     assert _col(User, "username").nullable is True
     assert _col(User, "password_hash").nullable is True
     assert _col(User, "email").nullable is True
-    assert _col(User, "email").unique is True  # UNIQUE kept (Postgres allows many NULLs)
+    assert _col(User, "email").unique is True  # UNIQUE 유지 (Postgres는 NULL 여러 개 허용)
     assert _col(User, "username").unique is True
 
 
@@ -42,7 +38,7 @@ def test_auth_identity_user_fk():
 
 
 def test_refresh_token_has_chain_id_and_hash_fields():
-    # chain_id (option A) links a rotation family for reuse-detection.
+    # chain_id (option A): reuse detection용으로 rotation 묶음을 이어 줌
     cols = RefreshToken.__table__.columns
     assert "chain_id" in cols
     assert "token_hash" in cols

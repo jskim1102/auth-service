@@ -1,16 +1,10 @@
-"""phase6 ← F8 — oauth_states + oauth_codes models (A안, additive).
-
-OAuth needs two server-side single-use, time-limited, hashed stores:
-  - oauth_states: CSRF state + PKCE code_verifier between authorize and callback.
-  - oauth_codes:   the short-lived one-time code between callback and exchange.
-Both follow the password_resets/refresh_tokens pattern (hash + expires_at + used)
-so they can be consumed atomically (UPDATE ... WHERE used=false RETURNING).
-"""
+"""phase6 ← F8 — oauth_states + oauth_codes 모델 검증 (A안, 기존 테이블은 그대로 두고 추가만)"""
 from app.db import Base
 from app.models import OAuthCode, OAuthState
 
 
 def _col(model, name):
+    """모델의 컬럼 객체를 이름으로 꺼내는 함수"""
     return model.__table__.columns[name]
 
 

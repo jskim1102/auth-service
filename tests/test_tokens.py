@@ -1,9 +1,4 @@
-"""phase3.ckpt2 #20 — JWT access tokens, RS256, adversarial (F4, audit #3).
-
-issue_access(user) → RS256 JWT signed with the env private key, TTL clamped at
-<=900s. verify_access(token) → claims, or raises on tamper / expiry / wrong key.
-Keys are loaded from env paths, never hardcoded.
-"""
+"""phase3.ckpt2 #20 — JWT access token, RS256, 공격 관점 검증 (F4, audit #3)"""
 import time
 
 import jwt
@@ -13,7 +8,10 @@ from app.tokens import issue_access, verify_access, TokenError
 
 
 class _User:
+    """issue_access에 넘길 최소 사용자 객체 (.id·.email만 가짐)"""
+
     def __init__(self, id=1, email="a@b.com"):
+        """테스트용 id·email을 저장하는 생성자"""
         self.id = id
         self.email = email
 
@@ -27,7 +25,7 @@ def test_access_is_rs256_and_carries_subject():
 
 
 def test_access_ttl_clamped_at_900(monkeypatch):
-    # Even with a larger env TTL, exp-iat must never exceed 900 (audit #3).
+    # env TTL이 더 커도 exp-iat은 절대 900을 넘으면 안 됨 (audit #3)
     monkeypatch.setenv("ACCESS_TTL", "100000")
     token = issue_access(_User())
     claims = verify_access(token)
@@ -43,7 +41,7 @@ def test_access_ttl_uses_env_when_below_cap(monkeypatch):
 
 def test_access_verify_rejects_tampered_token():
     token = issue_access(_User())
-    # Flip the last char of the payload/signature region.
+    # 토큰 끝(서명 부분) 세 글자를 바꿔 변조
     tampered = token[:-3] + ("aaa" if token[-3:] != "aaa" else "bbb")
     with pytest.raises(TokenError):
         verify_access(tampered)
@@ -58,7 +56,7 @@ def test_access_verify_rejects_expired_token(monkeypatch):
 
 
 def test_access_verify_rejects_token_signed_with_wrong_key():
-    # A token signed by an unrelated RSA key must not verify against our public key.
+    # 상관없는 RSA 키로 서명한 토큰은 우리 공개키로 검증되면 안 됨
     from cryptography.hazmat.primitives.asymmetric import rsa
     from cryptography.hazmat.primitives import serialization
 

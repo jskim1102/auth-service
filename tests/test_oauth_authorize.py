@@ -1,9 +1,4 @@
-"""phase6.ckpt1 ← F8 — GET /auth/oauth/{provider}/authorize.
-
-302 to the provider consent URL carrying a CSRF state and a PKCE S256 challenge;
-the state + PKCE code_verifier are persisted (oauth_states) for the callback to
-consume. Unsupported provider → 404. client_id comes from env.
-"""
+"""phase6.ckpt1 ← F8 — GET /auth/oauth/{provider}/authorize 검증"""
 import hashlib
 import urllib.parse as up
 from datetime import datetime, timedelta, timezone
@@ -24,6 +19,7 @@ from tests.test_migration import _async_test_url
 
 @pytest_asyncio.fixture
 async def factory():
+    """테스트 DB에 붙는 session factory를 만드는 fixture"""
     engine = make_engine(_async_test_url())
     sf = async_sessionmaker(engine, expire_on_commit=False)
     yield sf
@@ -32,10 +28,12 @@ async def factory():
 
 @pytest_asyncio.fixture
 async def client(factory):
+    """oauth 라우터만 붙인 앱에 요청하는 httpx 클라이언트를 만드는 fixture"""
     app = FastAPI()
     app.include_router(router)
 
     async def _override_session():
+        """운영 get_session 대신 테스트 DB 세션을 주는 의존성 함수"""
         async with factory() as s:
             yield s
 
@@ -47,11 +45,12 @@ async def client(factory):
 
 @pytest.fixture(autouse=True)
 def _provider_client_ids(monkeypatch):
-    # Set non-empty ids so the URL-construction contract (client_id present) is testable.
+    """모든 테스트에서 provider client_id·scope env를 고정값으로 맞춰 두는 fixture"""
+    # 비어 있지 않은 id를 넣어 URL 구성 계약(client_id 포함)을 검사할 수 있게 함
     for p in ("NAVER", "KAKAO", "GOOGLE"):
         monkeypatch.setenv(f"{p}_CLIENT_ID", f"test-{p.lower()}-client-id")
-    # Pin scopes deterministically (don't inherit live .env): google/naver have a
-    # scope, KAKAO is EMPTY (omitted from the authorize URL — #27).
+    # scope를 결정적으로 고정 (실제 .env를 물려받지 않음): google/naver는 scope 있음,
+    # KAKAO는 빈 값 (authorize URL에서 생략 — #27)
     monkeypatch.setenv("GOOGLE_SCOPE", "openid email profile")
     monkeypatch.setenv("NAVER_SCOPE", "name email")
     monkeypatch.setenv("KAKAO_SCOPE", "")
@@ -64,13 +63,13 @@ async def test_authorize_redirects_302_with_state_and_pkce(client, factory, prov
     assert resp.status_code == 302
     location = resp.headers["location"]
     qs = up.parse_qs(up.urlparse(location).query)
-    # CSRF state + PKCE S256 challenge present in the consent URL.
+    # 동의 URL에 CSRF state + PKCE S256 challenge가 있어야 함
     assert qs.get("state"), "state missing from consent URL"
     assert qs.get("code_challenge"), "PKCE code_challenge missing"
     assert qs.get("code_challenge_method") == ["S256"]
     assert qs.get("response_type") == ["code"]
     assert qs.get("client_id"), "client_id missing"
-    # scope present for providers that define one; kakao's is empty (asserted below).
+    # scope를 정의한 provider는 scope 있음, kakao는 빈 값 (아래 테스트에서 확인)
     if provider != "kakao":
         assert qs.get("scope"), f"scope missing from {provider} consent URL"
 
@@ -84,8 +83,8 @@ async def test_authorize_google_scope_includes_email(client, factory):
 
 @pytest.mark.asyncio
 async def test_authorize_naver_can_request_profile_reconsent(client, factory):
-    # Naver remembers previously denied optional profile fields. A repair login
-    # needs the documented auth_type=reprompt flag to ask for email again.
+    # 네이버는 이전에 거부한 선택 프로필 항목을 기억함
+    # 복구 로그인에서 email을 다시 요청하려면 문서화된 auth_type=reprompt 필요
     resp = await client.get(
         "/auth/oauth/naver/authorize",
         params={"reprompt": "true"},
@@ -101,19 +100,19 @@ async def test_authorize_naver_can_request_profile_reconsent(client, factory):
 
 @pytest.mark.asyncio
 async def test_authorize_kakao_omits_scope_param(client, factory):
-    # #27: empty KAKAO_SCOPE → the scope param is OMITTED entirely (not scope=) so
-    # Kakao uses the app's default consent instead of rejecting invalid_scope.
+    # #27: 빈 KAKAO_SCOPE → scope 파라미터 자체를 생략 (scope= 아님)
+    # → 카카오가 invalid_scope로 거절하지 않고 앱 기본 동의 항목을 씀
     resp = await client.get("/auth/oauth/kakao/authorize", follow_redirects=False)
     assert resp.status_code == 302
     qs = up.parse_qs(up.urlparse(resp.headers["location"]).query)
     assert "scope" not in qs, "kakao authorize must omit scope when KAKAO_SCOPE is empty"
-    # state + PKCE still present (the rest of the contract holds).
+    # state + PKCE는 여전히 있음 (나머지 계약은 유지)
     assert qs.get("state") and qs.get("code_challenge")
 
 
 @pytest.mark.asyncio
 async def test_authorize_kakao_scope_override_included(client, factory, monkeypatch):
-    # After Kakao email review, KAKAO_SCOPE=account_email → scope param appears.
+    # 카카오 이메일 심사 후 KAKAO_SCOPE=account_email → scope 파라미터 등장
     monkeypatch.setenv("KAKAO_SCOPE", "account_email")
     resp = await client.get("/auth/oauth/kakao/authorize", follow_redirects=False)
     qs = up.parse_qs(up.urlparse(resp.headers["location"]).query)
@@ -123,6 +122,7 @@ async def test_authorize_kakao_scope_override_included(client, factory, monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("secure", [True, False])
 async def test_authorize_persists_state_row(client, factory, monkeypatch, secure):
+    """state row 저장 내용(해시·verifier·nonce 해시·만료)과 nonce 쿠키 속성을 COOKIE_SECURE 두 경우로 확인"""
     monkeypatch.setenv("COOKIE_SECURE", str(secure))
     monkeypatch.setenv("OAUTH_STATE_TTL", "123")
     before = datetime.now(timezone.utc)
@@ -133,9 +133,9 @@ async def test_authorize_persists_state_row(client, factory, monkeypatch, secure
     assert len(rows) == 1
     row = rows[0]
     assert row.provider == "google"
-    assert row.code_verifier  # PKCE verifier stored for the callback
+    assert row.code_verifier  # callback용 PKCE verifier 저장
     assert row.used is False
-    # state is stored HASHED, never the raw value that went to the provider.
+    # state는 해시로 저장 — provider로 나간 원문은 절대 저장 안 함
     location = resp.headers["location"]
     raw_state = up.parse_qs(up.urlparse(location).query)["state"][0]
     assert row.state_hash == hashlib.sha256(raw_state.encode()).hexdigest()
@@ -155,10 +155,10 @@ async def test_authorize_unknown_provider_404(client):
     assert resp.status_code == 404
 
 
-# --- fetch_userinfo normalization (REAL provider shapes → common form) ----------
-# These pin the per-provider userinfo mapping. The original bug (returning raw
-# json) hid because the callback mock returned a pre-normalized dict; testing the
-# mapping directly against REAL shapes is the guard.
+# --- fetch_userinfo 정규화 (실제 provider 응답 모양 → 공통 형식) ----------
+# provider별 userinfo 매핑을 고정하는 테스트들
+# 원래 버그(원본 JSON을 그대로 반환)는 callback mock이 이미 정규화된 dict를 돌려줘서 숨어 있었음
+# → 실제 모양으로 매핑을 직접 검사하는 것이 방어선
 def test_normalize_google_userinfo():
     from app.oauth.providers import _normalize_userinfo
 
@@ -197,8 +197,8 @@ def test_normalize_naver_userinfo():
         }
     }
     out = _normalize_userinfo("naver", raw)
-    # Naver does not expose the login id directly. For a @naver.com contact
-    # email, its local part is the closest stable username hint.
+    # 네이버는 로그인 아이디를 직접 주지 않음
+    # @naver.com 연락처 이메일이면 그 local part가 가장 가까운 안정적 username 힌트
     assert out == {
         "provider_uid": "n-9",
         "email": "naver-user@naver.com",
@@ -208,6 +208,7 @@ def test_normalize_naver_userinfo():
 
 
 def test_normalize_naver_userinfo_uses_profile_label_without_email():
+    """네이버 email이 없으면 nickname, 그것도 없으면 name을 username 힌트로 쓰는지 확인"""
     from app.oauth.providers import _normalize_userinfo
 
     nickname = _normalize_userinfo(
@@ -222,7 +223,7 @@ def test_normalize_naver_userinfo_uses_profile_label_without_email():
 
 
 def test_normalize_naver_error_in_200_raises_provider_error():
-    # #20: naver auth-fail returns HTTP 200 + {resultcode!="00", no response}.
+    # #20: 네이버 인증 실패는 HTTP 200 + {resultcode!="00", response 없음}
     from app.oauth.providers import ProviderError, _normalize_userinfo
 
     with pytest.raises(ProviderError):
@@ -230,7 +231,7 @@ def test_normalize_naver_error_in_200_raises_provider_error():
 
 
 def test_normalize_missing_uid_raises_provider_error():
-    # #20: a malformed payload (no uid) must raise, not KeyError → 500.
+    # #20: 잘못된 payload(uid 없음)는 ProviderError여야 함 — KeyError → 500이 아니라
     from app.oauth.providers import ProviderError, _normalize_userinfo
 
     for provider, bad in [("google", {}), ("kakao", {}), ("naver", {"response": {}})]:
@@ -239,7 +240,7 @@ def test_normalize_missing_uid_raises_provider_error():
 
 
 def test_email_verified_string_false_is_untrusted():
-    # #20: bool("false")==True trap — explicit truthiness must reject the string.
+    # #20: bool("false")==True 함정 — 명시적 참 값 판정이 문자열 "false"를 거절해야 함
     from app.oauth.providers import _normalize_userinfo
 
     out = _normalize_userinfo("google", {"sub": "g", "email": "a@e.com", "email_verified": "false"})

@@ -1,9 +1,4 @@
-"""Test bootstrap: load .env into the environment before any app module imports.
-
-The app reads config from env (Settings) and the DB suite reads TEST_DATABASE_URL
-directly (option A). Loading .env here lets the bare `pytest ...` Run command work
-without the caller having to `source .env` first. Real env vars already set win.
-"""
+"""모든 테스트가 공유하는 준비 코드(.env 로딩, 메일 차단, DB 비우기), pytest가 가장 먼저 읽음"""
 import os
 from pathlib import Path
 
@@ -16,6 +11,7 @@ _ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
 
 def _load_env() -> None:
+    """프로젝트 루트의 .env를 읽어 아직 없는 키만 os.environ에 넣기 위한 함수"""
     if not _ENV_FILE.exists():
         return
     for line in _ENV_FILE.read_text().splitlines():
@@ -23,17 +19,20 @@ def _load_env() -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip())
+        os.environ.setdefault(key.strip(), value.strip())  # 이미 설정된 실제 환경 변수가 우선
 
 
+# app 모듈이 import되기 전에 실행 → `source .env` 없이 `pytest`만으로 실행 가능
 _load_env()
 
 
 @pytest.fixture(autouse=True)
 def smtp_outbox(monkeypatch):
+    """모든 테스트에서 실제 SMTP 발송을 막고 보낸 메일을 모으기 위한 fixture, 반환값: EmailMessage 목록"""
     messages = []
 
     async def capture(message, **kwargs):
+        """aiosmtplib.send 대신 메시지를 목록에 추가만 하는 가짜 함수"""
         messages.append(message)
 
     monkeypatch.setattr("aiosmtplib.send", capture)
@@ -42,30 +41,23 @@ def smtp_outbox(monkeypatch):
 
 @pytest_asyncio.fixture(autouse=True)
 async def _clean_db():
-    """Central, metadata-driven test isolation against the persistent test postgres.
+    """테스트끼리 데이터가 섞이지 않게 매 테스트 전에 모든 테이블을 비우는 fixture"""
 
-    Before each test, delete every table in reverse FK order
-    (Base.metadata.sorted_tables, reversed). This auto-covers ALL registered
-    models — current four plus any future user-FK table (e.g. phase6
-    oauth_states / oauth_codes) — with zero per-file maintenance. Replaces the
-    old bespoke per-file cleanup blocks (deprecated): adding a model no longer
-    means editing N test fixtures (was the recurring FK-cleanup treadmill).
-
-    autouse + function-scope: every test starts from a clean DB without having
-    to reference the fixture. Skips silently if TEST_DATABASE_URL is unset (the
-    non-DB unit tests, e.g. token tests, don't need it).
-    """
+    # TEST_DATABASE_URL이 없으면 건너뜀 (토큰 테스트 같은 DB 없는 단위 테스트용)
     url = os.getenv("TEST_DATABASE_URL")
     if not url:
         yield
         return
 
-    # Import models so every table is registered on Base.metadata before we read it.
+    # metadata를 읽기 전에 models를 import해 모든 테이블을 Base.metadata에 등록
     import app.models  # noqa: F401
     from app.db import Base
 
     engine = create_async_engine(url)
     factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    # FK 역순으로 삭제: 자식 테이블(refresh_tokens 등)을 먼저 지워야 users 삭제가 FK 위반이 안 남
+    # 등록된 모델 전부가 대상 → 모델을 추가해도 이 코드를 고칠 필요 없음
     async with factory() as session:
         for table in reversed(Base.metadata.sorted_tables):
             await session.execute(delete(table))

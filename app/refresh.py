@@ -1,11 +1,4 @@
-"""Refresh tokens — issue, rotate, reuse-detection (F4, security core).
-
-Only the sha256 hash of a token is persisted (plaintext is returned once to the
-caller and never stored). Rotation revokes the presented token and issues a new
-one in the same chain. Presenting an already-revoked token is treated as theft:
-the entire chain (chain_id family) is revoked and the call raises (CTO option A —
-other chains/devices are left untouched).
-"""
+"""refresh token 발급·교체(rotation)·재사용 감지(reuse detection)를 맡는 파일 (F4, 보안 핵심)"""
 import hashlib
 import secrets
 import uuid
@@ -17,40 +10,44 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import RefreshToken
 
-DEFAULT_REFRESH_TTL = 60 * 60 * 24 * 14  # 14 days
+# refresh token은 DB에 기록되어 revoke 가능 → 수명을 길게 둠 (access token은 revoke 불가라 짧음)
+DEFAULT_REFRESH_TTL = 60 * 60 * 24 * 14  # 14일
 
-# Postgres SQLSTATEs that mean "the txn lost a lock race, retry is safe":
-# 40P01 = deadlock_detected, 40001 = serialization_failure.
+# "txn이 lock 경쟁에서 져서 abort됨, 재시도해도 안전"을 뜻하는 Postgres SQLSTATE
+# 40P01 = deadlock_detected(두 작업이 서로를 기다리며 멈춰서 DB가 한쪽을 취소)
+# 40001 = serialization_failure(동시에 실행된 작업끼리 충돌해서 DB가 한쪽을 취소)
 _RETRYABLE_SQLSTATES = {"40P01", "40001"}
 
 
 class RefreshError(Exception):
-    """Raised on expired, unknown, or reused (revoked) refresh tokens."""
+    """refresh token이 만료·미등록·재사용(이미 revoke)일 때 호출자에게 알리기 위한 예외"""
 
 
 def _hash(raw: str) -> str:
+    """토큰 원문을 DB 저장·조회용 sha256 hex 문자열로 바꾸는 함수"""
+
+    # 해시만 저장하는 이유: DB가 유출돼도 해시로는 토큰을 쓸 수 없음 (요청엔 원문이 필요)
+    # salt 없는 sha256으로 충분한 이유: 토큰이 32바이트 이상 랜덤이라 추측·사전 대입 불가
+    #   또 해시 값으로 바로 조회해야 해서 같은 입력 → 같은 출력이어야 함
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def _now() -> datetime:
+    """만료 계산·비교에 쓸 현재 시각(UTC, timezone 포함)을 돌려주는 함수"""
     return datetime.now(timezone.utc)
 
 
 def _is_retryable(exc: DBAPIError) -> bool:
+    """DB 에러가 deadlock·serialization failure라서 재시도해도 되는지 판단하는 함수 (#10)"""
+
+    # exc.orig: asyncpg 원본 예외
     return getattr(getattr(exc, "orig", None), "sqlstate", None) in _RETRYABLE_SQLSTATES
 
 
 async def _revoke_chain(session: AsyncSession, chain_id) -> None:
-    """Burn the whole rotation family — idempotent, deadlock-resilient (#10).
-
-    The chain-wide `UPDATE ... WHERE chain_id` touches multiple rows, so two
-    concurrent reuse-burns on the same chain can acquire row locks in different
-    orders across separate postgres backends and deadlock (40P01). Because the
-    burn is idempotent (re-revoking already-revoked rows is a no-op), a deadlock
-    victim can simply roll back and retry once. The caller still raises
-    RefreshError afterwards either way, so reuse always maps to 401 — never 500.
+    """reuse detection 시 rotation family 전체를 revoke하기 위한 함수 — idempotent, deadlock에 강함 (#10)
     """
-    for attempt in range(2):  # original try + one retry
+    for attempt in range(2):  # 원래 시도 + 재시도 1회
         try:
             await session.execute(
                 update(RefreshToken)
@@ -62,9 +59,9 @@ async def _revoke_chain(session: AsyncSession, chain_id) -> None:
         except DBAPIError as exc:
             await session.rollback()
             if attempt == 0 and _is_retryable(exc):
-                continue  # lost a lock race — retry the idempotent burn once
-            # Persistent failure: the winning txn has (or will) revoke the chain,
-            # so swallow and let the caller raise RefreshError → 401 (never 500).
+                continue  # lock 경쟁에서 짐 — idempotent한 revoke를 한 번 더
+            # 계속 실패: 이긴 txn이 이미 chain을 revoke했거나 곧 할 것
+            # → 예외를 삼키고 호출자가 RefreshError → 401로 처리하게 함 (500 안 됨)
             return
 
 
@@ -76,85 +73,99 @@ async def issue_refresh(
     ttl_seconds: int = DEFAULT_REFRESH_TTL,
     commit: bool = True,
 ) -> str:
-    """Mint a refresh token, store its hash, return the plaintext (once).
-
-    When ``commit`` is False the successor row is only flushed into the current
-    transaction; the caller owns the commit. rotate_refresh uses this to fuse the
-    parent-revoke and successor-insert into one atomic commit.
-    """
+    """refresh token을 새로 만들어 해시를 저장하고 원문을 돌려주는 함수"""
+    # secrets: 암호학적으로 안전한 난수, 32바이트 → URL-safe base64 약 43자
     raw = secrets.token_urlsafe(32)
     row = RefreshToken(
         token_hash=_hash(raw),
         user_id=user_id,
-        chain_id=chain_id or uuid.uuid4(),
+        chain_id=chain_id or uuid.uuid4(),  # 새 로그인이면 None으로 들어와 새 chain 시작
         expires_at=_now() + timedelta(seconds=ttl_seconds),
         revoked=False,
     )
     session.add(row)
+
+    # commit=False: add만 하고 commit은 호출자가 함
+    #   → rotate_refresh가 "이전 토큰 revoke + 새 토큰 insert"를 commit 한 번으로 묶음
     if commit:
         await session.commit()
+
+    # DB엔 해시만 있어 원문을 다시 얻을 수 없음 → 호출자가 바로 응답에 실어야 함
     return raw
 
 
 async def rotate_refresh(session: AsyncSession, raw_token: str) -> str:
-    """Validate + rotate atomically. Reuse of a revoked token burns the whole chain.
-
-    The check-and-revoke is a SINGLE conditional UPDATE so concurrent rotations of
-    one token cannot all pass a stale "not revoked" read (the TOCTOU race). Exactly
-    one caller's UPDATE affects the row; every other caller gets zero rows and is
-    treated as reuse/theft — the whole chain is revoked and the call raises.
-    """
+    """refresh token을 검증하고 새 토큰으로 교체하기 위한 함수"""
     token_hash = _hash(raw_token)
-    # Conditional revoke WITHOUT an immediate commit: the parent row stays locked
-    # inside this open txn so a concurrent replay-loser blocks on it until we commit
-    # (successor included) — fusing revoke + successor-insert into one atomic step.
+   
+    # 1) --------------------------------------- 조건부 revoke — 바로 commit하지 않음 -------------------------------------
+    #    → 이 txn이 열려 있는 동안 이전 토큰 row의 lock이 유지됨
+    #    → 동시에 같은 토큰을 재사용한 요청은 우리가 (새 토큰까지 넣고) commit할 때까지 대기
+    #    → revoke + 새 토큰 insert가 하나의 원자적 단계가 됨
+    #    확인과 revoke를 UPDATE 한 문장으로 합친 이유 (TOCTOU 방지)
+    #    - SELECT로 확인한 뒤 UPDATE하면, 동시에 온 두 요청이 모두 SELECT를 통과해 둘 다 새 토큰을 받음
+    #    - 한 문장이면 두 번째 UPDATE는 첫 txn commit까지 대기 후 WHERE를 다시 평가 → revoked=true라 0 row
     won = (
         await session.execute(
             update(RefreshToken)
-            .where(RefreshToken.token_hash == token_hash, RefreshToken.revoked.is_(False))
-            .values(revoked=True)
-            .returning(RefreshToken.chain_id, RefreshToken.user_id, RefreshToken.expires_at)
+            .where(RefreshToken.token_hash == token_hash, RefreshToken.revoked.is_(False))      # 해시가 같고 아직 폐기되지 않은 줄만
+            .values(revoked=True)                                                               # 폐기로 바꿈
+            .returning(RefreshToken.chain_id, RefreshToken.user_id, RefreshToken.expires_at)    # 바꾼 줄의 값을 바로 반환 받음
         )
     ).first()
+    # -----------------------------------------------------------------------------------------------------------------
 
+
+    # 2) --------------------------------------- 0 row: 토큰이 아예 없거나, 이미 revoke됨 ---------------------------------------
+    #    0 row UPDATE는 lock을 잡지 않음 → reuse 확인 SELECT 전에 빈 txn을 rollback으로 정리
+    # 1번에서 UPDATE로 바뀐 줄이 없을 때, 이유를 찾아내는 코드
     if won is None:
-        # Zero rows: either the token never existed, or it was already revoked. The
-        # 0-row UPDATE holds no locks, so release the idle txn before the reuse SELECT.
+        
+        # UPDATE 문으로 보낸 트랜잭션을 종료 시킴(깔끔하게 다음 작업을 진행하기 위함)
         await session.rollback()
+
+        # chain_id 컬럼 가져오기
         existing = (
             await session.execute(
                 select(RefreshToken.chain_id).where(RefreshToken.token_hash == token_hash)
             )
         ).first()
-        if existing is not None:
-            # Token exists but was already revoked → reuse/theft: burn the chain.
-            await _revoke_chain(session, existing.chain_id)
-            raise RefreshError("refresh token reuse detected — chain revoked")
+        
+        # 토큰은 있는데 이미 revoke됨 → 재사용/탈취: chain 전체 revoke
+        # - 공격자·피해자 모두 이 chain의 토큰을 잃음, 다른 로그인의 chain은 그대로 (CTO option A)
+        # - 같은 토큰으로 거의 동시에 온 정상 요청 둘도 여기로 와서 chain이 revoke됨
+        if existing is not None:  
+            await _revoke_chain(session, existing.chain_id)                         # 체인을 revoke
+            raise RefreshError("refresh token reuse detected — chain revoked")      # Error Raise
         raise RefreshError("unknown refresh token")
+    #-----------------------------------------------------------------------------------------------------------------
 
+
+    # 3) --------------------------------- 만료 확인 — UPDATE 조건엔 만료가 없어서 만료 토큰도 여기까지 옴 ----------------------------
+    # 즉, 폐기는 안 됐지만 14일이 지난 토큰
     chain_id, user_id, expires_at = won
+
+    # 만료 시각이 도래했는지
     if expires_at <= _now():
-        # Persist the revoke of the consumed token (matches prior behavior), then raise.
+        # 소비된 토큰의 revoke를 저장한 뒤 에러 (이전 동작과 동일하게 유지)
         await session.commit()
         raise RefreshError("refresh token expired")
+    #-----------------------------------------------------------------------------------------------------------------
 
-    # Winner: mint the successor in the same chain, then commit parent-revoke +
-    # successor-insert together so the two can never be seen apart.
+
+    # 4) --------------------- 이긴 요청: 같은 chain에 새 토큰 발급 → 이전 토큰 revoke + 새 토큰 insert를 함께 commit ------------------------
     new_raw = await issue_refresh(session, user_id, chain_id=chain_id, commit=False)
     await session.commit()
     return new_raw
+    #-----------------------------------------------------------------------------------------------------------------
 
 
 async def revoke_refresh(session: AsyncSession, raw_token: str) -> None:
-    """Logout revoke — idempotent, single-row, NEVER a chain burn (F6).
+    """로그아웃 시 제시된 refresh token 하나만 revoke하기 위한 함수 (F6)"""
 
-    Plain UPDATE of ONLY the presented token's row. Deliberately has NO
-    `revoked=false` guard and NO chain revocation: logging out (or double
-    logging-out, or presenting an unknown token) must not touch the rest of the
-    rotation family. Chain burning belongs solely to rotate_refresh on reuse of
-    an already-revoked token — triggering it on a benign logout would self-DoS
-    the user's other sessions. Unknown / already-revoked tokens are no-ops.
-    """
+    # 일부러 revoked=false 조건도 chain revoke도 없음
+    # - 두 번 로그아웃하거나 모르는 토큰이 와도 에러 없이 끝남 (idempotent)
+    # - 평범한 로그아웃이 rotation family의 나머지를 건드리면 사용자가 다른 세션을 끊는 self-DoS
     await session.execute(
         update(RefreshToken)
         .where(RefreshToken.token_hash == _hash(raw_token))

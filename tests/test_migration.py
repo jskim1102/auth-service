@@ -1,10 +1,4 @@
-"""phase3.ckpt1 #19 — Alembic migration builds the four tables on live postgres (F1).
-
-Runs `alembic upgrade head` against TEST_DATABASE_URL (host-facing, option A) then
-inspects the real database for the tables and their constraints. The migration is
-brought to a clean base first so the test is repeatable against the persistent DB.
-Inspection uses the async engine via run_sync — the project ships only asyncpg.
-"""
+"""phase3.ckpt1 #19 — Alembic migration이 실제 postgres에 인증 테이블을 만드는지 검증 (F1)"""
 import os
 import subprocess
 import sys
@@ -18,6 +12,7 @@ from app.models import AuthIdentity, User
 
 
 def _async_test_url() -> str:
+    """테스트 DB 주소를 가져오기 위한 함수, 없으면 이 테스트를 skip"""
     url = os.getenv("TEST_DATABASE_URL")
     if not url:
         pytest.skip("TEST_DATABASE_URL not set")
@@ -25,10 +20,10 @@ def _async_test_url() -> str:
 
 
 def _alembic(*args: str):
-    _async_test_url()  # env.py falls back to DATABASE_URL if TEST_DATABASE_URL is absent.
-    # conftest loaded .env into os.environ; pass it through so env.py sees TEST_DATABASE_URL.
-    # Invoke via the current interpreter (sys.executable -m alembic) so the test
-    # passes even when the venv isn't activated on PATH (#29).
+    """alembic CLI를 별도 프로세스로 실행하기 위한 함수 (예: _alembic("upgrade", "head")), 반환값: CompletedProcess"""
+    _async_test_url()  # TEST_DATABASE_URL이 없으면 env.py가 DATABASE_URL(운영 주소)로 가므로 먼저 skip 확인
+    # conftest가 .env를 os.environ에 올려 둠 → 그대로 넘겨 env.py가 TEST_DATABASE_URL을 보게 함
+    # 현재 인터프리터로 실행(sys.executable -m alembic) → venv가 PATH에 활성화 안 돼 있어도 통과 (#29)
     return subprocess.run(
         [sys.executable, "-m", "alembic", *args],
         capture_output=True,
@@ -39,7 +34,7 @@ def _alembic(*args: str):
 
 
 async def _inspect(fn):
-    """Run a sync sqlalchemy inspect callback against the live DB via the async engine."""
+    """동기식 sqlalchemy inspect 콜백을 async engine으로 실제 DB에 실행하기 위한 함수, 반환값: 콜백 결과"""
     engine = create_async_engine(_async_test_url())
     async with engine.connect() as conn:
         result = await conn.run_sync(lambda sync_conn: fn(inspect(sync_conn)))
@@ -49,14 +44,17 @@ async def _inspect(fn):
 
 @pytest.fixture(scope="module", autouse=True)
 def migrated_db():
-    # The per-test cleanup needs the current tables, even on a fresh test DB.
+    """이 모듈의 테스트 전에 테스트 DB를 최신 스키마(head)로 올려 두기 위한 fixture (모듈당 1회)"""
+    # test마다 도는 정리(conftest _clean_db)가 현재 테이블들을 필요로 함 — 새로 만든 테스트 DB에서도
     up = _alembic("upgrade", "head")
     assert up.returncode == 0, up.stderr
 
 
 @pytest.mark.asyncio
 async def test_all_four_tables_created():
-    # Run after _clean_db: the historical NOT NULL downgrade predates id-only users.
+    """base까지 downgrade 후 head로 upgrade해 처음 4개 테이블이 생기는지 확인 (전체 체인 왕복)"""
+    # _clean_db로 데이터가 빈 뒤에 실행됨: 옛 NOT NULL downgrade(b23f467001cb)는 id-only 사용자가
+    # 생기기 전 기준이라 email NULL row가 있으면 실패
     down = _alembic("downgrade", "base")
     assert down.returncode == 0, down.stderr
     up = _alembic("upgrade", "head")
@@ -112,6 +110,7 @@ async def test_password_resets_fk():
 
 @pytest.mark.asyncio
 async def test_email_verification_migration_preserves_existing_user():
+    """이메일 인증 migration(aa038b574ef1) 이전부터 있던 사용자가 upgrade 뒤에도 남고 미인증(NULL)인지 확인"""
     down = _alembic("downgrade", "b23f467001cb")
     assert down.returncode == 0, down.stderr
     engine = create_async_engine(_async_test_url())
@@ -154,6 +153,7 @@ async def test_email_verification_schema():
 
 @pytest.mark.asyncio
 async def test_backfill_provider_verified_emails():
+    """56cb8b7f20a4: email 있는 구글·카카오 사용자만 인증 처리, local·네이버·email 없음은 그대로, 기존 인증 시각 유지"""
     down = _alembic("downgrade", "aa038b574ef1")
     assert down.returncode == 0, down.stderr
     engine = create_async_engine(_async_test_url())
@@ -191,6 +191,7 @@ async def test_backfill_provider_verified_emails():
 
 @pytest.mark.asyncio
 async def test_clear_legacy_naver_emails():
+    """f36c8d250b17: 비밀번호 없음·미인증·네이버 전용 사용자만 users.email을 비우고 identity email은 유지하는지 확인"""
     down = _alembic("downgrade", "a7bd24c390e1")
     assert down.returncode == 0, down.stderr
     engine = create_async_engine(_async_test_url())

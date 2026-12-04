@@ -1,12 +1,4 @@
-"""phase4.ckpt3 #4 — POST /auth/token/refresh (F5).
-
-Accepts the refresh from the httpOnly cookie OR the request body (body wins if
-both present, user-confirmed). Rotates via app.refresh.rotate_refresh (the
-atomic #22 reuse-detection path — one call per request, no pre-SELECT), returns
-new {access_token, refresh_token} in the body AND the rotated refresh as an
-httpOnly cookie. Expired/revoked → 401; reuse of a revoked token triggers the
-whole-chain burn (F4) and → 401.
-"""
+"""phase4.ckpt3 #4 — POST /auth/token/refresh 검증 (F5)"""
 import asyncio
 import uuid
 
@@ -28,7 +20,8 @@ from tests.test_migration import _async_test_url
 
 @pytest_asyncio.fixture
 async def factory():
-    # DB isolation is handled centrally by the autouse _clean_db fixture (conftest).
+    """테스트 DB에 붙는 session factory를 만드는 fixture"""
+    # DB 격리는 conftest의 autouse _clean_db fixture가 한곳에서 처리
     engine = make_engine(_async_test_url())
     sf = async_sessionmaker(engine, expire_on_commit=False)
     yield sf
@@ -37,10 +30,12 @@ async def factory():
 
 @pytest_asyncio.fixture
 async def client(factory):
+    """auth_token 라우터만 붙인 앱에 요청하는 httpx 클라이언트를 만드는 fixture"""
     app = FastAPI()
     app.include_router(router)
 
     async def _override_session():
+        """운영 get_session 대신 테스트 DB 세션을 주는 의존성 함수"""
         async with factory() as s:
             yield s
 
@@ -52,6 +47,7 @@ async def client(factory):
 
 @pytest_asyncio.fixture
 async def user(factory):
+    """refresh 발급 대상이 될 사용자 하나를 DB에 넣어 두는 fixture"""
     async with factory() as s:
         u = User(email=f"{uuid.uuid4().hex[:12]}@e.com")
         s.add(u)
@@ -61,6 +57,7 @@ async def user(factory):
 
 
 async def _row(factory, raw):
+    """토큰 원문으로 refresh_tokens row를 조회하기 위한 함수, 없으면 None"""
     async with factory() as s:
         return (
             await s.execute(
@@ -78,7 +75,7 @@ async def test_refresh_from_body_returns_new_tokens(client, factory, user):
     body = resp.json()
     assert body["access_token"]
     assert body["refresh_token"]
-    assert body["refresh_token"] != raw  # rotated to a new token
+    assert body["refresh_token"] != raw  # 새 토큰으로 rotation됨
 
 
 @pytest.mark.asyncio
@@ -96,7 +93,7 @@ async def test_refresh_rotated_cookie_equals_body_and_httponly(client, factory, 
 async def test_refresh_from_cookie_when_no_body(client, factory, user):
     async with factory() as s:
         raw = await issue_refresh(s, user.id)
-    client.cookies.set("refresh_token", raw)  # set on client (per-request is deprecated)
+    client.cookies.set("refresh_token", raw)  # 클라이언트에 설정 (요청별 cookies= 인자는 deprecated)
     resp = await client.post("/auth/token/refresh", json={})
     assert resp.status_code == 200
     assert resp.json()["access_token"]
@@ -106,10 +103,10 @@ async def test_refresh_from_cookie_when_no_body(client, factory, user):
 async def test_refresh_from_cookie_no_body_at_all(client, factory, user):
     async with factory() as s:
         raw = await issue_refresh(s, user.id)
-    client.cookies.set("refresh_token", raw)  # set on client (per-request is deprecated)
-    resp = await client.post("/auth/token/refresh")  # NO body at all (no json=)
+    client.cookies.set("refresh_token", raw)  # 클라이언트에 설정 (요청별 cookies= 인자는 deprecated)
+    resp = await client.post("/auth/token/refresh")  # body 자체가 없음 (json= 없음)
     assert resp.status_code == 200
-    assert resp.json()["refresh_token"] != raw  # rotated to a new token
+    assert resp.json()["refresh_token"] != raw  # 새 토큰으로 rotation됨
 
 
 @pytest.mark.asyncio
@@ -133,7 +130,7 @@ async def test_refresh_old_token_now_revoked(client, factory, user):
 @pytest.mark.asyncio
 async def test_refresh_expired_returns_401(client, factory, user):
     async with factory() as s:
-        raw = await issue_refresh(s, user.id, ttl_seconds=-1)  # already expired
+        raw = await issue_refresh(s, user.id, ttl_seconds=-1)  # 이미 만료
     resp = await client.post("/auth/token/refresh", json={"refresh_token": raw})
     assert resp.status_code == 401
 
@@ -147,10 +144,10 @@ async def test_refresh_reuse_returns_401_and_burns_chain(client, factory, user):
                 select(RefreshToken.chain_id).where(RefreshToken.token_hash == _hash(raw))
             )
         ).scalar_one()
-    # First rotation succeeds, raw is now revoked, a child exists in the chain.
+    # 첫 rotation 성공 → raw는 revoke, chain에 자식 토큰 생김
     first = await client.post("/auth/token/refresh", json={"refresh_token": raw})
     assert first.status_code == 200
-    # Replaying the revoked raw → reuse/theft: 401 AND the whole chain is burned.
+    # revoke된 raw 재사용 → 재사용/탈취: 401 + chain 전체 revoke
     reuse = await client.post("/auth/token/refresh", json={"refresh_token": raw})
     assert reuse.status_code == 401
     async with factory() as s:
@@ -159,8 +156,8 @@ async def test_refresh_reuse_returns_401_and_burns_chain(client, factory, user):
                 select(RefreshToken).where(RefreshToken.chain_id == chain_id)
             )
         ).scalars().all()
-    assert rows  # chain exists
-    assert all(r.revoked for r in rows)  # whole chain revoked (F4)
+    assert rows  # chain 존재
+    assert all(r.revoked for r in rows)  # chain 전체 revoke (F4)
 
 
 @pytest.mark.asyncio
@@ -171,25 +168,14 @@ async def test_refresh_no_token_at_all_returns_401(client):
 
 @pytest.mark.asyncio
 async def test_concurrent_reuse_burn_never_raises_dbapi_deadlock(factory, user):
-    """#10 regression — chain-burn under concurrent reuse must surface as the
-    contractual RefreshError (→401), NEVER a raw DBAPIError/DeadlockDetectedError
-    (→500). F5 says reuse→401.
+    """#10 회귀 — 동시 재사용 중 chain revoke가 deadlock 에러(→500)가 아니라 RefreshError(→401)로 끝나는지 확인"""
 
-    REAL cross-connection concurrency: each gather task gets its OWN session
-    (= its own postgres backend), so the chain-wide `UPDATE ... WHERE chain_id`
-    in _revoke_chain can interleave row-lock acquisition across backends and
-    deadlock. In-process ASGITransport cannot surface this (one event loop,
-    serialized) — the reviewer caught it only on a multi-worker uvicorn. Several
-    rounds because a deadlock is timing-dependent (reviewer saw ~1/10).
-
-    Pre-fix: at least one task raises a bare DBAPIError (the asyncpg deadlock) →
-    this test fails. Post-fix: the burn is retried/falls back to RefreshError, so
-    every reuse result is a RefreshError and zero DBAPIErrors escape.
-    """
+    # chain 전체 UPDATE가 연결마다 row lock을 엇갈리게 잡으면 deadlock 가능 → task마다 별도 DB 연결 사용
+    # 타이밍 의존이라 여러 round 반복 (리뷰어 관찰 약 1/10)
     ROUNDS, FANOUT = 10, 12
     for _ in range(ROUNDS):
-        # Fresh chain each round: one parent + several rotated children, then the
-        # parent is revoked so every replay below is "reuse of a revoked token".
+        # round마다 새 chain: 부모 하나 + rotation된 자식 여러 개
+        # 이어서 부모를 revoke → 아래 재사용은 전부 "revoke된 토큰의 재사용"
         async with factory() as s:
             raw = await issue_refresh(s, user.id)
             chain_id = (
@@ -197,31 +183,32 @@ async def test_concurrent_reuse_burn_never_raises_dbapi_deadlock(factory, user):
                     select(RefreshToken.chain_id).where(RefreshToken.token_hash == _hash(raw))
                 )
             ).scalar_one()
-            # Several siblings so the chain-burn UPDATE touches multiple rows
-            # (single-row burns can't deadlock the way the multi-row one does).
+            # 형제 토큰을 여러 개 둬 chain revoke UPDATE가 여러 row를 건드리게 함
+            # (row 하나짜리 revoke는 여러 row짜리처럼 deadlock 날 수 없음)
             for _ in range(5):
                 await issue_refresh(s, user.id, chain_id=chain_id)
-        # First rotation revokes `raw`; now every concurrent replay is reuse.
+        # 첫 rotation이 `raw`를 revoke → 이제 모든 동시 재사용은 reuse
         async with factory() as s0:
             await rotate_refresh(s0, raw)
 
         async def replay_reuse():
-            async with factory() as s:  # own connection
+            """revoke된 raw로 rotation을 시도하고 결과 종류를 문자열로 돌려주는 함수"""
+            async with factory() as s:  # 자기 연결
                 try:
                     await rotate_refresh(s, raw)
-                    return "rotated"  # should never happen for a revoked token
+                    return "rotated"  # revoke된 토큰이면 절대 나오면 안 됨
                 except RefreshError:
-                    return "refresh_error"  # the contractual reuse signal (→401)
+                    return "refresh_error"  # 계약상 재사용 신호 (→401)
                 except DBAPIError as exc:
-                    # A leaked deadlock/serialization error = the #10 defect (→500).
+                    # deadlock·serialization 에러가 새어 나옴 = #10 결함 (→500)
                     return f"dbapi:{getattr(exc.orig, 'sqlstate', '?')}"
 
         results = await asyncio.gather(*[replay_reuse() for _ in range(FANOUT)])
         leaked = [r for r in results if isinstance(r, str) and r.startswith("dbapi:")]
         assert not leaked, f"deadlock/serialization error leaked (→500 not 401): {leaked}"
-        # Reuse must never mint a valid child.
+        # 재사용으로 유효한 자식이 생기면 안 됨
         assert "rotated" not in results
-        # And the chain must end fully revoked (idempotent burn completed).
+        # chain은 끝에 전부 revoke돼 있어야 함 (idempotent revoke 완료)
         async with factory() as s:
             rows = (
                 await s.execute(

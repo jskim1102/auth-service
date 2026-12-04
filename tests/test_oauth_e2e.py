@@ -1,20 +1,4 @@
-"""phase6 ← F8 — OAuth end-to-end CONTRACT test (authorize → callback → exchange).
-
-Drives the FULL round-trip the way a REAL provider drives it, for all three
-providers, to catch any remaining request/response-shape mismatch the unit tests
-miss (the class of bug behind #19/#20/#21):
-
-  1. authorize → 302 whose params a real provider would accept (response_type,
-     client_id, redirect_uri=the service callback, state, scope, S256 challenge);
-     state persisted.
-  2. provider HTTP is mocked at the TRANSPORT only (real token + REAL userinfo
-     shapes per provider) so exchange_code/fetch_userinfo actually run.
-  3. callback driven EXACTLY as the provider redirects back: ONLY ?code=&state=
-     (no redirect_uri param), feeding back the REAL state authorize issued →
-     302 to the success URL with a one-time code; no raw tokens in the URL;
-     refresh as httpOnly cookie.
-  4. exchange that one-time code → {access_token, refresh_token}; code single-use.
-"""
+"""phase6 ← F8 — OAuth end-to-end 계약 테스트 (authorize → callback → exchange)"""
 import urllib.parse as up
 
 import pytest
@@ -31,11 +15,11 @@ from app.routes.oauth import BROWSER_COOKIE, router
 from app.tokens import verify_access
 from tests.test_migration import _async_test_url
 
-SUCCESS_URL = "http://localhost:5176/auth/callback"  # {OAUTH_REDIRECT_BASE}/auth/callback, whitelisted
+SUCCESS_URL = "http://localhost:5176/auth/callback"  # {OAUTH_REDIRECT_BASE}/auth/callback, whitelist에 있음
 EMAIL = "person@example.com"
 
-# REAL per-provider userinfo payload shapes (what each provider's userinfo endpoint
-# actually returns) — the transport mock serves these so real normalization runs.
+# provider별 실제 userinfo payload 모양 (각 provider userinfo endpoint가 실제로 주는 형태)
+# 전송 mock이 이것을 돌려줌 → 실제 정규화 코드가 실행됨
 REAL_USERINFO = {
     "google": {"sub": "g-sub-1", "email": EMAIL, "email_verified": True},
     "kakao": {"id": 778899, "kakao_account": {"email": EMAIL, "is_email_verified": True}},
@@ -46,9 +30,10 @@ REAL_USERINFO = {
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
-    # Pin ALL redirect env to the localhost base the test asserts — don't inherit
-    # the live .env (deployment may point it at a tunnel/public IP). is_allowed_redirect
-    # reads ALLOWED_REDIRECT_URIS via lru-cached get_settings, so set it + clear cache (#23).
+    """모든 테스트에서 redirect·CORS·client_id env를 localhost 기준으로 고정하는 fixture"""
+    # redirect 관련 env를 테스트가 확인하는 localhost 기준으로 모두 고정 — 실제 .env를 물려받지 않음
+    # (배포 환경은 터널·공인 IP를 가리킬 수 있음), is_allowed_redirect는 lru_cache된 get_settings로
+    # ALLOWED_REDIRECT_URIS를 읽으므로 값 설정 + 캐시 비우기 (#23)
     monkeypatch.setenv("OAUTH_REDIRECT_BASE", "http://localhost:5176")
     monkeypatch.setenv("ALLOWED_REDIRECT_URIS", "http://localhost:5176/auth/callback")
     monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5176")
@@ -57,14 +42,16 @@ def _env(monkeypatch):
     from app.config import get_settings
     get_settings.cache_clear()
     yield
-    get_settings.cache_clear()  # don't leak the pinned Settings to other tests
+    get_settings.cache_clear()  # 고정한 Settings가 다른 테스트로 새지 않게
 
 
 def _install_transport(monkeypatch, provider):
-    """Mock httpx transport only; serve this provider's REAL userinfo shape."""
+    """httpx 전송 계층만 mock해 이 provider의 실제 userinfo 모양을 돌려주게 하기 위한 함수"""
     userinfo = REAL_USERINFO[provider]
 
     class _Resp:
+        """가짜 httpx 응답: raise_for_status 통과, json()은 넣어 준 payload"""
+
         def __init__(self, payload):
             self._p = payload
 
@@ -75,6 +62,8 @@ def _install_transport(monkeypatch, provider):
             return self._p
 
     class _Client:
+        """가짜 httpx.AsyncClient: post = 토큰 교환 응답, get = provider userinfo 응답"""
+
         def __init__(self, *a, **k):
             pass
 
@@ -84,7 +73,7 @@ def _install_transport(monkeypatch, provider):
         async def __aexit__(self, *a):
             return False
 
-        async def post(self, url, **kwargs):  # token exchange
+        async def post(self, url, **kwargs):  # 토큰 교환
             return _Resp({"access_token": "prov-at", "token_type": "Bearer"})
 
         async def get(self, url, **kwargs):  # userinfo
@@ -95,6 +84,7 @@ def _install_transport(monkeypatch, provider):
 
 @pytest_asyncio.fixture
 async def factory():
+    """테스트 DB에 붙는 session factory를 만드는 fixture"""
     engine = make_engine(_async_test_url())
     sf = async_sessionmaker(engine, expire_on_commit=False)
     yield sf
@@ -103,10 +93,12 @@ async def factory():
 
 @pytest_asyncio.fixture
 async def client(factory):
+    """oauth 라우터만 붙인 앱에 요청하는 httpx 클라이언트를 만드는 fixture"""
     app = FastAPI()
     app.include_router(router)
 
     async def _override_session():
+        """운영 get_session 대신 테스트 DB 세션을 주는 의존성 함수"""
         async with factory() as s:
             yield s
 
@@ -123,7 +115,7 @@ async def client(factory):
 async def test_oauth_full_round_trip_real_provider_shape(client, factory, provider, expected_email, monkeypatch):
     _install_transport(monkeypatch, provider)
 
-    # 1. authorize → 302 with params a real provider accepts.
+    # 1) authorize → 실제 provider가 받아들일 파라미터로 302
     authz = await client.get(f"/auth/oauth/{provider}/authorize", follow_redirects=False)
     assert authz.status_code == 302
     assert client.cookies.get(BROWSER_COOKIE)
@@ -131,34 +123,35 @@ async def test_oauth_full_round_trip_real_provider_shape(client, factory, provid
     assert authz_qs["response_type"] == ["code"]
     assert authz_qs["client_id"][0]
     assert authz_qs["redirect_uri"][0].endswith(f"/auth/oauth/{provider}/callback")
-    # scope present for google/naver; kakao omits it (empty default scope, #27).
+    # google/naver는 scope 있음, kakao는 생략 (기본 scope가 빈 값, #27)
     if provider != "kakao":
         assert authz_qs["scope"][0]
     else:
         assert "scope" not in authz_qs
     assert authz_qs["code_challenge_method"] == ["S256"]
-    real_state = authz_qs["state"][0]  # the state the provider will echo back
+    real_state = authz_qs["state"][0]  # provider가 그대로 돌려줄 state
 
-    # 3. callback EXACTLY as the provider redirects back: ONLY code + state.
+    # 3) provider가 돌려보내는 그대로 callback 호출: code + state만
     cb = await client.get(
         f"/auth/oauth/{provider}/callback",
-        params={"code": "real-auth-code", "state": real_state},  # no redirect_uri
+        params={"code": "real-auth-code", "state": real_state},  # redirect_uri 없음
         follow_redirects=False,
     )
     assert cb.status_code == 302, f"{provider} callback should 302, got {cb.status_code}"
     loc = cb.headers["location"]
     assert loc.startswith(SUCCESS_URL)
-    assert "access_token" not in loc and "refresh_token" not in loc  # no raw tokens in URL
-    # #28 P1: callback does NOT set the refresh cookie — exchange is the sole issuer.
+    assert "access_token" not in loc and "refresh_token" not in loc  # URL에 토큰 원문 없음
+    # #28 P1: callback은 refresh 쿠키를 설정하지 않음 — exchange가 유일한 발급처
+    # set-cookie는 nonce 쿠키 삭제(Max-Age=0) 하나뿐
     assert not list(client.cookies)
     header, = cb.headers.get_list("set-cookie")
     assert header.startswith(BROWSER_COOKIE + "=") and "Max-Age=0" in header
     one_time = up.parse_qs(up.urlparse(loc).query)["code"][0]
 
-    # 4. exchange the one-time code → real tokens + the refresh httpOnly cookie.
+    # 4) one-time code exchange → 실제 토큰 + refresh httpOnly 쿠키
     ex = await client.post("/auth/oauth/exchange", json={"code": one_time})
     assert ex.status_code == 200
-    assert "httponly" in ex.headers.get("set-cookie", "").lower()  # cookie issued HERE
+    assert "httponly" in ex.headers.get("set-cookie", "").lower()  # 쿠키는 여기서 발급
     body = ex.json()
     assert body["access_token"] and body["refresh_token"]
     claims = verify_access(body["access_token"])
@@ -170,12 +163,13 @@ async def test_oauth_full_round_trip_real_provider_shape(client, factory, provid
     assert (user.email_verified_at is not None) == (expected_email is not None)
     assert identity.user_id == user.id and identity.provider == provider
     assert identity.email == EMAIL
-    # reuse of the one-time code fails.
+    # one-time code 재사용은 실패
     reuse = await client.post("/auth/oauth/exchange", json={"code": one_time})
     assert reuse.status_code == 400
 
 
 async def _provider_callback(client, provider, monkeypatch):
+    """authorize → callback까지 실행하고 callback이 302로 보낸 주소(location)를 돌려주는 함수"""
     _install_transport(monkeypatch, provider)
     authz = await client.get(f"/auth/oauth/{provider}/authorize")
     assert authz.status_code == 302
@@ -187,6 +181,7 @@ async def _provider_callback(client, provider, monkeypatch):
 
 @pytest.mark.parametrize("provider", ["google", "kakao"])
 async def test_legacy_naver_contact_cannot_link(client, factory, monkeypatch, provider):
+    """옛 네이버 계정(미인증 연락처 email)과 같은 email의 구글·카카오 로그인은 합치지 않는지 확인"""
     async with factory.begin() as s:
         legacy = User(email=EMAIL)
         s.add(legacy)
@@ -205,6 +200,7 @@ async def test_legacy_naver_contact_cannot_link(client, factory, monkeypatch, pr
 
 @pytest.mark.parametrize(("first", "second"), [("google", "kakao"), ("kakao", "google")])
 async def test_verified_providers_link_to_same_account(client, factory, monkeypatch, first, second):
+    """같은 검증된 email의 구글·카카오 로그인이 순서와 상관없이 한 계정으로 합쳐지는지 확인"""
     subjects = []
     for provider in (first, second):
         location = await _provider_callback(client, provider, monkeypatch)
@@ -221,7 +217,8 @@ async def test_verified_providers_link_to_same_account(client, factory, monkeypa
 
 @pytest.mark.asyncio
 async def test_oauth_state_is_single_use_across_round_trip(client, monkeypatch):
-    # The state authorize issued is consumed by the first callback; replaying it fails.
+    # authorize가 발급한 state는 첫 callback에서 소비됨 → 같은 state 재사용은 실패
+    # (nonce 쿠키는 첫 callback이 지우므로 재사용 요청에 Cookie header로 직접 다시 넣음)
     _install_transport(monkeypatch, "google")
     authz = await client.get("/auth/oauth/google/authorize", follow_redirects=False)
     real_state = up.parse_qs(up.urlparse(authz.headers["location"]).query)["state"][0]
@@ -237,14 +234,16 @@ async def test_oauth_state_is_single_use_across_round_trip(client, monkeypatch):
         headers={"Cookie": f"{BROWSER_COOKIE}={nonce}"},
         params={"code": "c2", "state": real_state}, follow_redirects=False,
     )
-    assert replay.status_code == 400  # state already consumed
+    assert replay.status_code == 400  # state 이미 소비됨
 
 
 @pytest.mark.asyncio
 async def test_oauth_id_only_round_trip_no_email(client, factory, monkeypatch):
-    # #26 e2e: Kakao pre-email-review returns {id, kakao_account:{}} (NO email).
-    # Full round-trip must still complete → id-only user (email NULL) + tokens.
+    # #26 e2e: 이메일 심사 전 카카오는 {id, kakao_account:{}} (email 없음)
+    # 왕복 전체가 그래도 완료돼야 함 → id-only 사용자(email NULL) + 토큰
     class _Resp:
+        """가짜 httpx 응답: raise_for_status 통과, json()은 넣어 준 payload"""
+
         def __init__(self, p):
             self._p = p
 
@@ -255,6 +254,8 @@ async def test_oauth_id_only_round_trip_no_email(client, factory, monkeypatch):
             return self._p
 
     class _Client:
+        """가짜 httpx.AsyncClient: post = 토큰 응답, get = email 없는 카카오 userinfo"""
+
         def __init__(self, *a, **k):
             pass
 
@@ -268,7 +269,7 @@ async def test_oauth_id_only_round_trip_no_email(client, factory, monkeypatch):
             return _Resp({"access_token": "at"})
 
         async def get(self, url, **k):
-            return _Resp({"id": 555111, "kakao_account": {}})  # NO email (pre-review)
+            return _Resp({"id": 555111, "kakao_account": {}})  # email 없음 (심사 전)
 
     monkeypatch.setattr(providers.httpx, "AsyncClient", _Client)
 
@@ -285,16 +286,17 @@ async def test_oauth_id_only_round_trip_no_email(client, factory, monkeypatch):
     async with factory() as s:
         user = (await s.execute(select(User))).scalar_one()
         ident = (await s.execute(select(AuthIdentity).where(AuthIdentity.provider_uid == "555111"))).scalar_one()
-    assert user.email is None  # id-only: provisioned with NO email
+    assert user.email is None  # id-only: email 없이 생성
     assert ident.user_id == user.id and ident.provider == "kakao"
 
 
 @pytest.mark.asyncio
 async def test_oauth_kakao_nickname_backfills_username(client, factory, monkeypatch):
-    # profile_nickname consent (KAKAO_SCOPE): userinfo carries
-    # kakao_account.profile.nickname and it lands in users.username so the
-    # operator dashboard can identify id-only Kakao accounts.
+    # profile_nickname 동의(KAKAO_SCOPE): userinfo에 kakao_account.profile.nickname이 오고
+    # users.username에 들어감 → 운영 대시보드에서 id-only 카카오 계정을 알아볼 수 있음
     class _Resp:
+        """가짜 httpx 응답: raise_for_status 통과, json()은 넣어 준 payload"""
+
         def __init__(self, p):
             self._p = p
 
@@ -305,6 +307,8 @@ async def test_oauth_kakao_nickname_backfills_username(client, factory, monkeypa
             return self._p
 
     class _Client:
+        """가짜 httpx.AsyncClient: post = 토큰 응답, get = 닉네임만 있는 카카오 userinfo"""
+
         def __init__(self, *a, **k):
             pass
 
@@ -337,9 +341,11 @@ async def test_oauth_kakao_nickname_backfills_username(client, factory, monkeypa
     assert user.email is None
     assert user.username == "홍길동"
 
-    # Second id-only account with the SAME nickname must not 500 on the
-    # unique constraint — it gets a suffixed username instead.
+    # 같은 닉네임의 두 번째 id-only 계정은 unique 제약으로 500이 나면 안 됨
+    # — 대신 접미사(uid 끝 4자리)가 붙은 username을 받음
     class _Client2(_Client):
+        """첫 계정과 닉네임이 같은 다른 카카오 사용자 userinfo를 돌려주는 가짜 클라이언트"""
+
         async def get(self, url, **k):
             return _Resp({
                 "id": 777333,

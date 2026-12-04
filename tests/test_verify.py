@@ -1,10 +1,4 @@
-"""phase7.ckpt2 ← F10 — JWKS + verify (host token-verification surface).
-
-GET /.well-known/jwks.json → RS256 PUBLIC JWK set (kty/use/alg/n/e/kid), with NO
-private key components ever exposed. GET /auth/verify validates a presented access
-token and returns its claims, else 401. The JWKS kid MUST match the kid stamped in
-the access-token header so a host can select the right key.
-"""
+"""phase7.ckpt2 ← F10 — JWKS + verify (host용 토큰 검증 창구) 검증"""
 import jwt
 import pytest
 import pytest_asyncio
@@ -15,11 +9,13 @@ from app.models import User
 from app.routes.verify import router
 from app.tokens import issue_access
 
+# RSA JWK의 개인키 성분 이름들 — JWKS 응답에 하나라도 있으면 유출
 PRIVATE_JWK_COMPONENTS = {"d", "p", "q", "dp", "dq", "qi"}
 
 
 @pytest_asyncio.fixture
 async def client():
+    """verify 라우터만 붙인 앱에 요청하는 httpx 클라이언트를 만드는 fixture (DB 불필요)"""
     app = FastAPI()
     app.include_router(router)
     transport = ASGITransport(app=app)
@@ -28,6 +24,7 @@ async def client():
 
 
 def _token():
+    """검증 대상이 될 유효한 access token을 발급하는 함수 (DB에 붙지 않은 User 사용)"""
     return issue_access(User(id=1, email="v@e.com"))
 
 
@@ -85,7 +82,7 @@ async def test_verify_missing_token_401(client):
 
 @pytest.mark.asyncio
 async def test_verify_query_token_no_longer_accepted(client):
-    # #29: the ?token= channel was removed — a valid token in the query is ignored
-    # (no header) → 401, so tokens can't leak via URL / access log / Referer.
+    # #29: ?token= 경로는 제거됨 — query의 유효한 토큰은 무시(header 없음) → 401
+    # → 토큰이 URL·access log·Referer로 새지 않음
     resp = await client.get("/auth/verify", params={"token": _token()})
     assert resp.status_code == 401

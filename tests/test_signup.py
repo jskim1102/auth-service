@@ -1,14 +1,4 @@
-"""phase4.ckpt1 #1 — POST /auth/signup (F2).
-
-argon2-hashed local signup: inserts users + auth_identities(provider=local),
-returns 201. Stored password_hash must start with $argon2 and never equal the
-plaintext. Duplicate email or username → 409.
-
-Test harness (CTO-approved): a per-module local FastAPI app mounts only the
-router under test and overrides get_session → TEST_DATABASE_URL (option A).
-app/main.py is NOT touched here (that is phase8.ckpt2). Unique emails/usernames
-per test so the persistent test postgres never collides across runs.
-"""
+"""phase4.ckpt1 #1 — POST /auth/signup 검증 (F2)"""
 import uuid
 
 import pytest
@@ -26,7 +16,8 @@ from tests.test_migration import _async_test_url
 
 @pytest_asyncio.fixture
 async def factory():
-    # DB isolation is handled centrally by the autouse _clean_db fixture (conftest).
+    """테스트 DB에 붙는 session factory를 만드는 fixture"""
+    # DB 격리는 conftest의 autouse _clean_db fixture가 한곳에서 처리
     engine = make_engine(_async_test_url())
     sf = async_sessionmaker(engine, expire_on_commit=False)
     yield sf
@@ -35,10 +26,12 @@ async def factory():
 
 @pytest_asyncio.fixture
 async def client(factory):
+    """auth_local 라우터만 붙인 앱에 요청하는 httpx 클라이언트를 만드는 fixture"""
     app = FastAPI()
     app.include_router(router)
 
     async def _override_session():
+        """운영 get_session 대신 테스트 DB 세션을 주는 의존성 함수"""
         async with factory() as s:
             yield s
 
@@ -49,6 +42,7 @@ async def client(factory):
 
 
 def _creds():
+    """테스트마다 겹치지 않는 가입 정보(username·email·비밀번호)를 만드는 함수"""
     tag = uuid.uuid4().hex[:12]
     return {"username": f"user-{tag}", "email": f"{tag}@e.com", "password": "S3cret-pass!"}
 
@@ -93,7 +87,7 @@ async def test_signup_duplicate_email_returns_409(client):
     creds = _creds()
     first = await client.post("/auth/signup", json=creds)
     assert first.status_code == 201
-    dup = dict(creds, username=f"user-{uuid.uuid4().hex[:12]}")  # same email, new username
+    dup = dict(creds, username=f"user-{uuid.uuid4().hex[:12]}")  # 같은 email, 새 username
     resp = await client.post("/auth/signup", json=dup)
     assert resp.status_code == 409
 
@@ -103,14 +97,14 @@ async def test_signup_duplicate_username_returns_409(client):
     creds = _creds()
     first = await client.post("/auth/signup", json=creds)
     assert first.status_code == 201
-    dup = dict(creds, email=f"{uuid.uuid4().hex[:12]}@e.com")  # same username, new email
+    dup = dict(creds, email=f"{uuid.uuid4().hex[:12]}@e.com")  # 같은 username, 새 email
     resp = await client.post("/auth/signup", json=dup)
     assert resp.status_code == 409
 
 
 @pytest.mark.asyncio
 async def test_signup_empty_password_422(client):
-    # #29: an empty (or short) password must be rejected 422, not provisioned 201.
+    # #29: 빈(또는 짧은) 비밀번호는 201로 만들어지지 않고 422로 거절돼야 함
     resp = await client.post("/auth/signup", json=dict(_creds(), password=""))
     assert resp.status_code == 422
 

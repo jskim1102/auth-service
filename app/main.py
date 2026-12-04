@@ -1,9 +1,4 @@
-"""ASGI app assembly (phase8.ckpt2 — full).
-
-Mounts every documented router and applies the phase8.ckpt1 security middleware
-(rate-limit + CORS). Grew from the interim phase4-only form (EXTENDED, not
-rewritten). Add new routers/middleware here.
-"""
+"""보안 설정과 모든 라우터를 붙여 FastAPI 앱을 만드는 파일, uvicorn이 `app.main:app`으로 실행"""
 from fastapi import FastAPI
 
 from app.routes.auth_email import router as auth_email_router
@@ -17,22 +12,24 @@ from app.routes.oauth import router as oauth_router
 from app.routes.verify import router as verify_router
 from app.security.middleware import apply_security
 
+# FastAPI 앱 인스턴스, title은 /docs(OpenAPI) 제목
 app = FastAPI(title="auth-service")
 
-# Cross-cutting security (rate-limit + CORS) before the routers.
+# 공통 보안(rate limit + CORS)을 라우터보다 먼저 설정
 apply_security(app)
 
-# Local auth (signup / login / logout / token refresh).
+# include_router: APIRouter에 모아 둔 경로들을 앱에 등록, 등록 순서는 경로가 겹치지 않아 동작에 무관
+# local 인증 (가입·로그인·로그아웃 / 이메일 인증 / 토큰 갱신)
 app.include_router(auth_local_router)
 app.include_router(auth_email_router)
 app.include_router(auth_token_router)
-# Password reset + username (아이디) recovery.
+# 비밀번호 재설정 + 아이디 찾기
 app.include_router(auth_reset_router)
 app.include_router(auth_find_router)
-# SNS OAuth (authorize / callback / exchange).
+# SNS OAuth (authorize / callback / exchange)
 app.include_router(oauth_router)
-# User info + host verification surface.
+# 사용자 정보 + host용 토큰 검증 창구
 app.include_router(me_router)
 app.include_router(verify_router)
-# Health.
+# 헬스 체크
 app.include_router(health_router)

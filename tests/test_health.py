@@ -1,7 +1,4 @@
-"""phase8.ckpt3 ← F11 — GET /auth/health.
-
-Liveness probe: always {status: ok}, no auth, no DB dependency.
-"""
+"""phase8.ckpt3 ← F11 — GET /auth/health 검증"""
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
@@ -12,6 +9,7 @@ from app.routes.health import router
 
 @pytest_asyncio.fixture
 async def client():
+    """health 라우터만 붙인 앱에 요청을 보내는 httpx 클라이언트를 만드는 fixture"""
     app = FastAPI()
     app.include_router(router)
     transport = ASGITransport(app=app)

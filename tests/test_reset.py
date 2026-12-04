@@ -1,11 +1,4 @@
-"""phase5.ckpt1 #12 — POST /auth/password/reset (F7).
-
-Validates an unused, unexpired reset token (matched by sha256 hash), sets a new
-argon2 password_hash on the user, marks the token used, returns 204. A reused
-(already-used) or expired token returns 400. An unknown token returns 400.
-
-Same local-app harness as the other phase5 tests.
-"""
+"""phase5.ckpt1 #12 — POST /auth/password/reset 검증 (F7)"""
 import asyncio
 import hashlib
 import secrets
@@ -30,12 +23,14 @@ from tests.test_migration import _async_test_url
 
 
 def _hash(raw: str) -> str:
+    """토큰 원문을 sha256 hex로 바꾸는 함수 (app과 같은 계산으로 DB row를 직접 만들기 위해)"""
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
 @pytest_asyncio.fixture
 async def factory():
-    # DB isolation is handled centrally by the autouse _clean_db fixture (conftest).
+    """테스트 DB에 붙는 session factory를 만드는 fixture"""
+    # DB 격리는 conftest의 autouse _clean_db fixture가 한곳에서 처리
     engine = make_engine(_async_test_url())
     sf = async_sessionmaker(engine, expire_on_commit=False)
     yield sf
@@ -44,11 +39,13 @@ async def factory():
 
 @pytest_asyncio.fixture
 async def client(factory):
+    """auth_reset + auth_token 라우터를 붙인 앱에 요청하는 httpx 클라이언트를 만드는 fixture"""
     app = FastAPI()
     app.include_router(router)
     app.include_router(token_router)
 
     async def _override_session():
+        """운영 get_session 대신 테스트 DB 세션을 주는 의존성 함수"""
         async with factory() as s:
             yield s
 
@@ -59,7 +56,7 @@ async def client(factory):
 
 
 async def _make_user_with_token(factory, *, ttl_seconds=1800, used=False, email="reset@example.com", verified_at=None):
-    """Create a user with a known old password and a reset token; return (email, raw_token)."""
+    """옛 비밀번호를 아는 사용자와 재설정 토큰을 DB에 만들기 위한 함수, 반환값: (email, 토큰 원문)"""
     raw_token = uuid.uuid4().hex + uuid.uuid4().hex
     async with factory() as s:
         user = User(email=email, username=f"u-{uuid.uuid4().hex[:8]}",
@@ -83,13 +80,14 @@ async def _make_user_with_token(factory, *, ttl_seconds=1800, used=False, email=
     (None, None),
 ])
 async def test_reset_valid_token_sets_password_and_returns_204(client, factory, email, verified_at):
+    """정상 재설정 + 이메일 인증 처리 규칙을 세 경우(미인증 email, 인증된 email, email 없음)로 확인"""
     _, raw = await _make_user_with_token(factory, email=email, verified_at=verified_at)
     resp = await client.post("/auth/password/reset", json={"token": raw, "new_password": "BrandNew1!"})
     assert resp.status_code == 204
     async with factory() as s:
         user = (await s.execute(select(User).where(User.email == email))).scalar_one()
         row = (await s.execute(select(PasswordReset).where(PasswordReset.user_id == user.id))).scalar_one()
-    # New password verifies, old one no longer does, token marked used.
+    # 새 비밀번호는 맞고, 옛 비밀번호는 더 이상 안 맞고, 토큰은 used
     assert verify_password("BrandNew1!", user.password_hash)
     assert not verify_password("OldPass1!", user.password_hash)
     assert user.password_hash.startswith("$argon2")
@@ -105,17 +103,17 @@ async def test_reset_reused_token_returns_400(client, factory):
     email, raw = await _make_user_with_token(factory)
     first = await client.post("/auth/password/reset", json={"token": raw, "new_password": "BrandNew1!"})
     assert first.status_code == 204
-    # Replaying the now-used token must fail.
+    # 이미 사용된 토큰을 다시 쓰면 실패해야 함
     second = await client.post("/auth/password/reset", json={"token": raw, "new_password": "Another1!"})
     assert second.status_code == 400
 
 
 @pytest.mark.asyncio
 async def test_reset_expired_token_returns_400(client, factory):
-    email, raw = await _make_user_with_token(factory, ttl_seconds=-1)  # already expired
+    email, raw = await _make_user_with_token(factory, ttl_seconds=-1)  # 이미 만료
     resp = await client.post("/auth/password/reset", json={"token": raw, "new_password": "BrandNew1!"})
     assert resp.status_code == 400
-    # Password must be unchanged.
+    # 비밀번호는 그대로여야 함
     async with factory() as s:
         user = (await s.execute(select(User).where(User.email == email))).scalar_one()
     assert verify_password("OldPass1!", user.password_hash)
@@ -136,6 +134,7 @@ async def test_reset_unknown_token_returns_400(client):
 
 @pytest.mark.parametrize(("invalid_length", "valid_length"), [(7, 8), (129, 128)])
 async def test_reset_password_length_checked_before_consume(client, factory, invalid_length, valid_length):
+    """비밀번호 길이 위반(7자·129자)은 422로 끝나고 토큰은 소비되지 않아, 이어서 유효 길이로 재설정 가능한지 확인"""
     _, raw = await _make_user_with_token(factory)
     password = secrets.token_hex(65)
     invalid = await client.post("/auth/password/reset", json={
@@ -173,6 +172,7 @@ async def test_reset_revokes_all_sessions_for_its_user(client, factory):
 
 
 async def test_reset_revokes_session_issued_during_reset(client, factory, monkeypatch):
+    """토큰 소비 직후(revoke 전) 다른 연결이 발급한 refresh도 재설정이 revoke하는지 확인"""
     email, raw = await _make_user_with_token(factory)
     async with factory() as s:
         user_id = await s.scalar(select(User.id).where(User.email == email))
@@ -182,6 +182,7 @@ async def test_reset_revokes_session_issued_during_reset(client, factory, monkey
         concurrent_token = None
 
         async def issue_after_consume(*args, **kwargs):
+            """원래 scalar를 실행한 뒤, 첫 호출 때만 다른 연결로 refresh를 발급하는 감싼 함수"""
             nonlocal concurrent_token
             result = await consume(*args, **kwargs)
             if concurrent_token is None:
@@ -198,13 +199,15 @@ async def test_reset_revokes_session_issued_during_reset(client, factory, monkey
 
 
 async def test_reset_revokes_successor_committed_while_revoke_waits(client, factory, monkeypatch):
+    """reset의 revoke UPDATE가 rotation의 row lock을 기다리는 사이 commit된 후속 토큰도 revoke되는지 확인"""
     email, raw = await _make_user_with_token(factory)
     async with factory() as rotating:
         user_id = await rotating.scalar(select(User.id).where(User.email == email))
         prior = await issue_refresh(rotating, user_id)
         commit = rotating.commit
-        monkeypatch.setattr(rotating, "commit", rotating.flush)  # keep the rotation's row lock
+        monkeypatch.setattr(rotating, "commit", rotating.flush)  # commit 대신 flush → rotation의 row lock 유지
         successor = await rotate_refresh(rotating, prior)
+        # 이 연결(rotating)이 막고 있는 다른 backend가 있는지 = reset이 lock 대기 중인지
         waiting = text("""
             SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
                            AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
@@ -226,26 +229,19 @@ async def test_reset_revokes_successor_committed_while_revoke_waits(client, fact
 
 @pytest.mark.asyncio
 async def test_concurrent_reset_consumes_token_exactly_once(factory):
-    """#15 regression — single-use TOCTOU. A reset token must be consumable by
-    EXACTLY ONE concurrent request. The old SELECT→check used→UPDATE let N
-    concurrent resets all read used=false and all apply, consuming one single-use
-    token N times (account-takeover surface).
-
-    REAL cross-connection concurrency: a pooled engine gives each concurrent
-    httpx request a DISTINCT postgres backend (in-process ASGITransport over one
-    shared session is structurally blind to the race). Asserts exactly 1×204,
-    N-1×400, ZERO 500s, and the password is applied (winner only).
-    """
+    """#15 회귀 — 재설정 토큰은 동시 요청 중 정확히 하나만 소비하는지 확인 (TOCTOU)"""
     N = 12
     email, raw = await _make_user_with_token(factory)
 
-    # Pooled engine → distinct connections per concurrent request (real race).
+    # pool engine → 동시 요청마다 다른 연결 (실제 race), 세션 하나를 공유하면 race가 안 보임
+    # 옛 방식(SELECT → used 확인 → UPDATE)은 N개가 모두 used=false를 읽어 토큰 하나가 N번 소비됐음
     engine = create_async_engine(_async_test_url(), pool_size=N + 2, max_overflow=4)
     sf = async_sessionmaker(engine, expire_on_commit=False)
     app = FastAPI()
     app.include_router(router)
 
     async def _override_session():
+        """동시 요청마다 pool에서 별도 연결의 세션을 주는 의존성 함수"""
         async with sf() as s:
             yield s
 
@@ -254,6 +250,7 @@ async def test_concurrent_reset_consumes_token_exactly_once(factory):
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             async def attempt():
+                """같은 토큰으로 재설정을 한 번 요청하고 status code를 돌려주는 함수"""
                 r = await ac.post(
                     "/auth/password/reset",
                     json={"token": raw, "new_password": "BrandNew1!"},
@@ -269,7 +266,7 @@ async def test_concurrent_reset_consumes_token_exactly_once(factory):
     assert cnt.get(204, 0) == 1, f"single-use token consumed != once: {dict(cnt)}"
     assert cnt.get(400, 0) == N - 1, f"expected {N-1}×400, got {dict(cnt)}"
 
-    # The winner's password change is applied exactly once and the token is burned.
+    # 이긴 요청의 비밀번호 변경이 정확히 한 번 적용되고 토큰은 소비됨
     async with factory() as s:
         user = (await s.execute(select(User).where(User.email == email))).scalar_one()
         row = (await s.execute(select(PasswordReset).where(PasswordReset.user_id == user.id))).scalar_one()
