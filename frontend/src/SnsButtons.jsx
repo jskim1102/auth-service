@@ -8,6 +8,7 @@ const PROVIDERS = [
   { id: 'naver', label: 'Naver 로그인', className: 'sns-naver', mark: 'N' },
   { id: 'kakao', label: 'Kakao 로그인', className: 'sns-kakao', mark: 'K' },
   { id: 'google', label: 'Google 로그인', className: 'sns-google', mark: 'G' },
+  { id: 'github', label: 'GitHub 로그인', className: 'sns-github', mark: 'GH' },
 ]
 
 export default function SnsButtons() {

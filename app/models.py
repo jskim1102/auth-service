@@ -80,9 +80,9 @@ class AuthIdentity(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
 
     # 어떤 로그인 수단인지, SNS 재로그인은 이메일이 아니라 (provider, provider_uid)로 사용자를 찾음
-    provider: Mapped[str] = mapped_column(String, nullable=False)  # local|naver|kakao|google
+    provider: Mapped[str] = mapped_column(String, nullable=False)  # local|naver|kakao|google|github
 
-    # provider 쪽 사용자 고유 id (구글 sub, 카카오 id, 네이버 response.id), local은 가입 email
+    # provider 쪽 사용자 고유 id (구글 sub, 카카오 id, 네이버 response.id, 깃허브 id), local은 가입 email
     provider_uid: Mapped[str] = mapped_column(String, nullable=False)
 
     # provider가 준 email을 참고용으로 저장 (미검증이어도 저장), 계정 찾기·합치기에는 쓰지 않음
@@ -97,7 +97,7 @@ class AuthIdentity(Base):
 # - 원문 대신 sha256 해시 저장 + 만료 시각 + 1회용 플래그(used·revoked)
 # - 소비는 조건부 UPDATE ... RETURNING 한 문장 → 동시 요청 중 하나만 성공
 class RefreshToken(Base):
-    """발급한 refresh token 하나 (재설정 토큰, 원문은 저장 안 함, 해시만)"""
+    """발급한 refresh token 하나 (원문은 저장 안 함, 해시만)"""
 
     __tablename__ = "refresh_tokens"
 
@@ -194,7 +194,7 @@ class OAuthState(Base):
     code_verifier: Mapped[str] = mapped_column(String, nullable=False)  # PKCE verifier
 
     # 어느 provider로 시작했는지, 다른 provider의 callback에서 소비 불가
-    provider: Mapped[str] = mapped_column(String, nullable=False)  # naver|kakao|google
+    provider: Mapped[str] = mapped_column(String, nullable=False)  # naver|kakao|google|github
 
     # 만료 시각 = 발급 + 기본 10분 (OAUTH_STATE_TTL)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

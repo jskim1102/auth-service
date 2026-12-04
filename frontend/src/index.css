@@ -256,6 +256,16 @@ body {
   background: #f1f3f4;
 }
 
+.sns-github {
+  background: #24292f;
+  color: #fff;
+}
+.sns-github .sns-mark {
+  background: rgba(255, 255, 255, 0.16);
+  /* 두 글자라 한 글자 표시보다 작게 */
+  font-size: 11px;
+}
+
 /* --- /auth/me --- */
 .user-info {
   display: grid;

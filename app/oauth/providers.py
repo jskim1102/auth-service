@@ -1,10 +1,14 @@
-"""네이버·카카오·구글의 OAuth 설정과 HTTP 통신을 맡는 파일 (F8)"""
+"""네이버·카카오·구글·깃허브의 OAuth 설정과 HTTP 통신을 맡는 파일 (F8)"""
 import os
 from dataclasses import dataclass
 
 import httpx
 
-SUPPORTED = ("naver", "kakao", "google")
+SUPPORTED = ("naver", "kakao", "google", "github")
+
+# 깃허브는 공개로 해 둔 주소가 아니면 /user에 email을 주지 않음
+# → 기본 주소와 깃허브의 검증 여부는 이 주소에서 따로 읽음 (scope user:email 필요)
+GITHUB_EMAILS_URL = "https://api.github.com/user/emails"
 
 
 class ProviderError(Exception):
@@ -21,7 +25,8 @@ class Provider:
     userinfo_url: str  # provider access token으로 프로필 조회
     default_scope: str  # 내장 scope, 배포별로 {NAME}_SCOPE env로 덮어쓸 수 있음
 
-    # 아래 세 값은 읽을 때마다 env에서 가져옴, 없어도 앱 시작은 막지 않고 빈 문자열로 요청이 나감
+    # 아래 세 값은 읽을 때마다 env에서 가져옴, 없어도 앱 시작은 막지 않음
+    # client_id·client_secret은 없으면 빈 문자열로 요청이 나가고, scope는 없으면 기본 scope
     @property
     def client_id(self) -> str:
         """provider 개발자 콘솔에서 받은 client id를 env {NAME}_CLIENT_ID에서 읽는 property, 없으면 빈 문자열("")"""
@@ -66,6 +71,15 @@ _REGISTRY = {
         "https://openidconnect.googleapis.com/v1/userinfo",
         default_scope="openid email profile",
     ),
+    "github": Provider(
+        "github",
+        "https://github.com/login/oauth/authorize",
+        "https://github.com/login/oauth/access_token",
+        "https://api.github.com/user",
+        # user:email이 있어야 /user/emails를 읽을 수 있음
+        # 빼도 로그인은 됨 → email 없이 깃허브 id만 (심사 전 카카오와 같음)
+        default_scope="read:user user:email",
+    ),
 }
 
 
@@ -85,6 +99,9 @@ async def exchange_code(provider: Provider, code: str, code_verifier: str, redir
         try:
             resp = await client.post(
                 provider.token_url,
+                # 깃허브 토큰 endpoint는 JSON을 요청하지 않으면 form 형식으로 답함 → 항상 JSON 요청
+                # (나머지 provider는 이 header와 상관없이 JSON으로 답함)
+                headers={"Accept": "application/json"},
                 data={
                     "grant_type": "authorization_code",
                     "code": code,
@@ -116,7 +133,26 @@ async def fetch_userinfo(provider: Provider, access_token: str) -> dict:
             raise ProviderError(f"userinfo fetch failed: {exc}") from exc
         except ValueError as exc:
             raise ProviderError(f"userinfo not JSON: {exc}") from exc
+        if provider.name == "github" and isinstance(data, dict):
+            data = {**data, "emails": await _github_emails(client, access_token)}
     return _normalize_userinfo(provider.name, data)
+
+
+async def _github_emails(client: httpx.AsyncClient, access_token: str) -> list:
+    """깃허브의 email 목록을 읽는 함수, 읽지 못하면 빈 목록([])"""
+
+    # 읽지 못해도(user:email 미동의, API 오류) 로그인을 실패시키지 않음
+    # → 깃허브 id로는 이미 식별됨 → email 없는 id-only 로그인, 다음 로그인 때 검증된 주소를 채움
+    try:
+        resp = await client.get(
+            GITHUB_EMAILS_URL,
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        resp.raise_for_status()
+        emails = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return []
+    return emails if isinstance(emails, list) else []
 
 
 # provider가 "이메일 검증됨"으로 보낼 수 있는 참 값들, bool()이 아니라 명시적 집합으로 판단
@@ -193,5 +229,23 @@ def _normalize_userinfo(provider_name: str, data: dict) -> dict:
             # → 네이버 이메일은 계정 찾기·합치기·users.email에 절대 안 쓰임
             "email_verified": False,
             "username_hint": _naver_username_hint(response, email),
+        }
+    if provider_name == "github":
+        # 깃허브 /user: {id, login, ...}, email은 /user/emails에서: [{email, primary, verified, visibility}]
+        # 기본(primary) 주소 하나만 사용, 깃허브가 검증한 주소일 때만 계정 합치기에 쓰임
+        # /user의 공개 email은 검증 여부를 알 수 없어 쓰지 않음
+        uid = data.get("id")
+        if not uid:
+            raise ProviderError("github userinfo missing id")
+        primary = next(
+            (e for e in data.get("emails") or [] if isinstance(e, dict) and e.get("primary")),
+            {},
+        )
+        login = data.get("login")
+        return {
+            "provider_uid": str(uid),
+            "email": primary.get("email"),
+            "email_verified": _is_verified(primary.get("verified")),
+            "username_hint": login.strip() if isinstance(login, str) and login.strip() else None,
         }
     raise ValueError(f"unknown provider for userinfo normalization: {provider_name}")

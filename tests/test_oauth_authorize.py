@@ -47,16 +47,17 @@ async def client(factory):
 def _provider_client_ids(monkeypatch):
     """모든 테스트에서 provider client_id·scope env를 고정값으로 맞춰 두는 fixture"""
     # 비어 있지 않은 id를 넣어 URL 구성 계약(client_id 포함)을 검사할 수 있게 함
-    for p in ("NAVER", "KAKAO", "GOOGLE"):
+    for p in ("NAVER", "KAKAO", "GOOGLE", "GITHUB"):
         monkeypatch.setenv(f"{p}_CLIENT_ID", f"test-{p.lower()}-client-id")
     # scope를 결정적으로 고정 (실제 .env를 물려받지 않음): google/naver는 scope 있음,
     # KAKAO는 빈 값 (authorize URL에서 생략 — #27)
     monkeypatch.setenv("GOOGLE_SCOPE", "openid email profile")
     monkeypatch.setenv("NAVER_SCOPE", "name email")
     monkeypatch.setenv("KAKAO_SCOPE", "")
+    monkeypatch.delenv("GITHUB_SCOPE", raising=False)  # 깃허브는 내장 기본 scope 그대로
 
 
-@pytest.mark.parametrize("provider", ["naver", "kakao", "google"])
+@pytest.mark.parametrize("provider", ["naver", "kakao", "google", "github"])
 @pytest.mark.asyncio
 async def test_authorize_redirects_302_with_state_and_pkce(client, factory, provider):
     resp = await client.get(f"/auth/oauth/{provider}/authorize", follow_redirects=False)
@@ -79,6 +80,15 @@ async def test_authorize_google_scope_includes_email(client, factory):
     resp = await client.get("/auth/oauth/google/authorize", follow_redirects=False)
     qs = up.parse_qs(up.urlparse(resp.headers["location"]).query)
     assert "email" in qs.get("scope", [""])[0]
+
+
+@pytest.mark.asyncio
+async def test_authorize_github_asks_for_the_email_list_by_default(client, factory):
+    resp = await client.get("/auth/oauth/github/authorize", follow_redirects=False)
+    location = up.urlparse(resp.headers["location"])
+    assert (location.netloc, location.path) == ("github.com", "/login/oauth/authorize")
+    # user:email이 있어야 callback이 (비공개) 기본 주소를 읽을 수 있음
+    assert up.parse_qs(location.query)["scope"] == ["read:user user:email"]
 
 
 @pytest.mark.asyncio

@@ -27,7 +27,7 @@ docker compose up -d
 
 * 다른 웹 서비스에서 HTTP로 호출할 수 있는 독립 인증 서비스
 * 아이디·이메일 로그인, 이메일 인증, 아이디 찾기, 비밀번호 재설정 지원
-* 네이버·카카오·구글 로그인과 RS256 토큰의 공개 키(JWKS) 검증 지원
+* 네이버·카카오·구글·깃허브 로그인과 RS256 토큰의 공개 키(JWKS) 검증 지원
 * Compose로 인증 API, React 데모 화면, 전용 PostgreSQL 실행
 
 # 환경변수 (.env)
@@ -45,7 +45,8 @@ docker compose up -d
 | `NAVER_CLIENT_ID` · `NAVER_CLIENT_SECRET` | 선택 | 네이버 로그인 앱 자격 증명 |
 | `KAKAO_CLIENT_ID` · `KAKAO_CLIENT_SECRET` | 선택 | 카카오 로그인 앱 자격 증명 |
 | `GOOGLE_CLIENT_ID` · `GOOGLE_CLIENT_SECRET` | 선택 | 구글 로그인 앱 자격 증명 |
-| `NAVER_SCOPE` · `KAKAO_SCOPE` · `GOOGLE_SCOPE` | 선택 | 제공자별 요청 권한 |
+| `GITHUB_CLIENT_ID` · `GITHUB_CLIENT_SECRET` | 선택 | 깃허브 로그인 앱 자격 증명 |
+| `NAVER_SCOPE` · `KAKAO_SCOPE` · `GOOGLE_SCOPE` · `GITHUB_SCOPE` | 선택 | 제공자별 요청 권한 |
 | `ALLOWED_REDIRECT_URIS` | 직접 입력 | 로그인 완료 화면 주소 목록 |
 | `CORS_ORIGINS` | 직접 입력 | API 호출을 허용할 브라우저 출처 |
 | `OAUTH_REDIRECT_BASE` | 직접 입력 | SNS 콜백의 기준 주소 |
@@ -90,6 +91,7 @@ sudo ufw allow 5176/tcp
 | 네이버 | `<OAUTH_REDIRECT_BASE>/auth/oauth/naver/callback` |
 | 카카오 | `<OAUTH_REDIRECT_BASE>/auth/oauth/kakao/callback` |
 | 구글 | `<OAUTH_REDIRECT_BASE>/auth/oauth/google/callback` |
+| 깃허브 | `<OAUTH_REDIRECT_BASE>/auth/oauth/github/callback` |
 
 # 주의
 
@@ -98,6 +100,7 @@ sudo ufw allow 5176/tcp
 * 로그인 상태가 풀렸으면 해당 계정으로 로그인한 뒤 메일의 인증 링크를 다시 열어 확인
 * 외부 구글 로그인은 도메인의 HTTPS 콜백 주소가 필수이며 IP 주소·HTTP 콜백은 등록 불가
 * 네이버가 제공하는 이메일은 사용자가 수정할 수 있는 연락처이므로 계정 합치기에서 제외하고 네이버 계정 번호로만 로그인
+* 깃허브는 깃허브가 인증한 기본 이메일만 계정 합치기에 사용하며, `GITHUB_SCOPE`에서 `user:email`을 빼면 깃허브 계정 번호로만 로그인
 * 인증 컨테이너가 시작될 때마다 DB 마이그레이션 자동 적용
 * 기존 데이터가 바뀌는 마이그레이션이 있으므로 새 버전으로 다시 빌드·실행하기 전에 DB 백업 필수
 * `docker compose down -v` 실행 시 `postgres_data` 볼륨에 저장된 계정 DB까지 삭제

@@ -77,6 +77,9 @@ class _FakeAsyncClient:
     _token = {"access_token": "provider-access-token"}
     # 기본값: 실제 구글 OIDC userinfo 모양 (provider_uid가 아니라 sub)
     userinfo = {"sub": "ext-123", "email": "sns@e.com", "email_verified": True}
+    # 깃허브의 두 번째 호출(/user/emails) 응답: 실제 모양의 목록, 또는 던질 예외
+    emails = []
+    posts = []  # 토큰 교환 호출마다의 kwargs
 
     def __init__(self, *a, **k):
         pass
@@ -88,9 +91,14 @@ class _FakeAsyncClient:
         return False
 
     async def post(self, url, **kwargs):  # 토큰 교환
+        _FakeAsyncClient.posts.append(kwargs)
         return _FakeResp(self._token)
 
     async def get(self, url, **kwargs):  # userinfo
+        if url == providers.GITHUB_EMAILS_URL:
+            if isinstance(_FakeAsyncClient.emails, Exception):
+                raise _FakeAsyncClient.emails
+            return _FakeResp(_FakeAsyncClient.emails)
         return _FakeResp(_FakeAsyncClient.userinfo)
 
 
@@ -98,6 +106,8 @@ class _FakeAsyncClient:
 def _mock_provider(monkeypatch):
     """모든 테스트에서 provider HTTP 전송(httpx)만 가짜로 바꿔 두는 fixture"""
     _FakeAsyncClient.userinfo = {"sub": "ext-123", "email": "sns@e.com", "email_verified": True}
+    _FakeAsyncClient.emails = []
+    _FakeAsyncClient.posts = []
     monkeypatch.setattr(providers.httpx, "AsyncClient", _FakeAsyncClient)
 
     class _State:
@@ -106,6 +116,8 @@ def _mock_provider(monkeypatch):
         def __setitem__(self, key, value):
             if key == "userinfo":
                 _FakeAsyncClient.userinfo = value
+            if key == "emails":
+                _FakeAsyncClient.emails = value
 
     return _State()
 
@@ -398,6 +410,73 @@ async def test_callback_unverified_email_does_not_hijack_existing_account(
         assert (await s.scalars(select(OAuthCode.user_id))).one() == user.id
     assert (ident.provider, ident.provider_uid, ident.email) == (provider, "contact-id", "unv@e.com")
     assert ident.user_id != victim_id  # 피해자가 아니라 새 id-only 사용자에 연결
+
+
+# 실제 깃허브 /user 모양 — 주소를 비공개로 둔 사용자는 email이 null
+GITHUB_USER = {"id": 583231, "login": "octocat", "name": "The Octocat", "email": None}
+
+
+@pytest.mark.asyncio
+async def test_callback_github_uses_verified_primary_email_and_login(client, factory, _mock_provider):
+    _mock_provider["userinfo"] = GITHUB_USER
+    _mock_provider["emails"] = [
+        {"email": "583231+octocat@users.noreply.github.com", "primary": False, "verified": True, "visibility": None},
+        {"email": "octo@e.com", "primary": True, "verified": True, "visibility": "private"},
+    ]
+    raw_state = await _seed_state(factory, "github")
+    resp = await _cb(client, "github", raw_state)
+    assert resp.status_code == 302
+    async with factory() as s:
+        ident = (await s.scalars(select(AuthIdentity))).one()
+        user = await s.get(User, ident.user_id)
+    assert (ident.provider, ident.provider_uid, ident.email) == ("github", "583231", "octo@e.com")
+    assert user.email == "octo@e.com" and user.email_verified_at is not None
+    assert user.username == "octocat"
+    # 깃허브 토큰 endpoint는 JSON을 요청해야 JSON으로 답함
+    assert _FakeAsyncClient.posts[-1]["headers"] == {"Accept": "application/json"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("emails", "stored"), [
+    ([], None),  # user:email 미동의 — 목록이 비어 있음
+    (httpx.ConnectError("emails unreachable"), None),
+    ([{"email": "unv@e.com", "primary": True, "verified": False, "visibility": "public"}], "unv@e.com"),
+    # 검증됐어도 기본(primary) 주소가 아니면 쓰지 않음
+    ([{"email": "unv@e.com", "primary": False, "verified": True, "visibility": None}], None),
+])
+async def test_callback_github_without_verified_primary_email_is_id_only(
+    client, factory, _mock_provider, emails, stored
+):
+    async with factory() as s:
+        victim = User(email="unv@e.com", username="victim", password_hash="x")
+        s.add(victim); await s.flush(); victim_id = victim.id
+        await s.commit()
+    # /user의 공개 email도 믿지 않음
+    _mock_provider["userinfo"] = {**GITHUB_USER, "email": "unv@e.com"}
+    _mock_provider["emails"] = emails
+    raw_state = await _seed_state(factory, "github")
+    resp = await _cb(client, "github", raw_state)
+    assert resp.status_code == 302  # 로그인은 성공 — 깃허브 id로 식별
+    async with factory() as s:
+        ident = (await s.scalars(select(AuthIdentity))).one()
+        user = await s.get(User, ident.user_id)
+    assert (ident.provider, ident.provider_uid, ident.email) == ("github", "583231", stored)
+    assert user.email is None and user.email_verified_at is None
+    assert ident.user_id != victim_id
+
+
+@pytest.mark.asyncio
+async def test_callback_github_error_in_200_token_response_is_clean_400(client, factory, monkeypatch):
+    # 깃허브는 틀린·만료된 code를 HTTP 200 + {"error": ...}로 알림 (access_token 없음)
+    monkeypatch.setattr(_FakeAsyncClient, "_token", {
+        "error": "bad_verification_code",
+        "error_description": "The code passed is incorrect or expired.",
+    })
+    raw_state = await _seed_state(factory, "github")
+    resp = await _cb(client, "github", raw_state)
+    assert resp.status_code == 400
+    async with factory() as s:
+        assert (await s.scalars(select(AuthIdentity))).all() == []
 
 
 @pytest.mark.asyncio

@@ -138,6 +138,8 @@ async def login(
 
 
     # 1) 사용자 조회 + 공유 row lock (FOR SHARE)
+    #    이 lock을 지우면 안 됨: 비밀번호 재설정이 비밀번호를 바꾸기 전에 이 로그인의 refresh 발급을 끝내기 위함
+    #    → 재설정의 UPDATE(users row lock)와 직렬화 → 옛 비밀번호로 막 로그인한 세션이 재설정 뒤에 살아남지 않음
     user = await session.scalar(user_by_identifier(body.identifier).with_for_update(read=True))
 
     # 2) 비밀번호 확인
