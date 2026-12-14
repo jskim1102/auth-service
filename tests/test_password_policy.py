@@ -188,6 +188,15 @@ async def test_password_containing_identity_is_rejected(submit, breached, passwo
     assert breached[1] == []
 
 
+async def test_lookup_failure_does_not_block_user(submit, breach_api, monkeypatch):
+    """유출 조회 서비스가 응답하지 않아도 가입과 재설정이 되는지 확인"""
+    monkeypatch.setattr(password_policy, "is_breached", is_breached)
+    requests = breach_api(_refuse)
+    response, success = await submit("unlisted-pass-1")
+    assert response.status_code == success
+    assert len(requests) == 1
+
+
 async def test_identity_shorter_than_four_is_ignored(submit, breached):
     response, success = await submit("abc-xyz-12345", username="abc", email="xyz@example.com")
     assert response.status_code == success

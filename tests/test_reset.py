@@ -319,3 +319,14 @@ async def test_successful_reset_is_logged(client, factory, security_events):
     assert (await client.post("/auth/password/reset", json=body)).status_code == 204
     assert (await client.post("/auth/password/reset", json=body)).status_code == 400  # 이미 쓴 토큰
     assert [(e["event"], e["user_id"]) for e in security_events] == [("password_reset", user_id)]
+
+
+async def test_token_revoked_by_reset_is_not_logged_as_reuse(client, factory, security_events):
+    """재설정으로 끊긴 세션의 토큰을 다른 기기가 갱신해도 재사용으로 기록하지 않는지 확인"""
+    email, raw = await _make_user_with_token(factory)
+    async with factory() as s:
+        refresh = await issue_refresh(s, await s.scalar(select(User.id).where(User.email == email)))
+    body = {"token": raw, "new_password": secrets.token_urlsafe()}
+    assert (await client.post("/auth/password/reset", json=body)).status_code == 204
+    assert (await client.post("/auth/token/refresh", json={"refresh_token": refresh})).status_code == 401
+    assert [e["event"] for e in security_events] == ["password_reset"]

@@ -24,7 +24,7 @@ def require_access_claims(authorization: str | None = Header(default=None)) -> d
     token = authorization[len("Bearer "):]
 
     # 3) 토큰의 서명·만료 검증
-    # - 통과 → claim dict(sub·email·iat·exp) 반환
+    # - 통과 → claim dict(sub·email·email_verified·iat·exp) 반환
     # - 실패 → TokenError를 잡아 401로 바꿈, 자세한 실패 이유는 응답에 넣지 않음
     try:
         return verify_access(token)

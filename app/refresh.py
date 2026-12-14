@@ -173,7 +173,7 @@ async def rotate_refresh(session: AsyncSession, raw_token: str) -> str:
 
 
     # 3) --------------------------------- 만료 확인 — UPDATE 조건엔 만료가 없어서 만료 토큰도 여기까지 옴 ----------------------------
-    # 즉, 폐기는 안 됐지만 14일이 지난 토큰
+    # 즉, 폐기는 안 됐지만 만료됐거나 로그인한 지 30일이 지난 토큰
     chain_id, user_id, expires_at = won
 
     # 로그인 시각 = chain 첫 토큰의 발급 시각

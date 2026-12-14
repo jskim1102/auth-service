@@ -116,7 +116,7 @@ async def test_logout_keeps_other_logins(client, factory, user):
 
 
 @pytest.mark.asyncio
-async def test_logout_revokes_successor_of_concurrent_rotation(client, factory, user, monkeypatch):
+async def test_logout_revokes_successor_of_concurrent_rotation(client, factory, user, monkeypatch, security_events):
     # 로그아웃이 갱신의 row lock을 기다리는 사이 commit된 후속 토큰도 revoke되는지 확인
     async with factory() as rotating:
         raw = await issue_refresh(rotating, user.id)
@@ -138,6 +138,7 @@ async def test_logout_revokes_successor_of_concurrent_rotation(client, factory, 
             resp = await logout
     assert resp.status_code == 204
     assert (await _row(factory, successor)).revoked is True
+    assert security_events == []  # 정상 토큰으로 로그아웃한 것 → 재사용이 아님
 
 
 @pytest.mark.asyncio

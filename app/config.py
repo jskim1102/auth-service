@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     """필수 설정 4개를 담는 설정 클래스"""
 
     # env_file=".env": 현재 작업 디렉터리의 .env도 읽음, 같은 키가 있으면 실제 환경 변수가 우선
-    # extra="ignore": .env에 Settings에 없는 키(SMTP_* 등)가 있어도 에러 안 냄
+    # extra="ignore": .env에 Settings에 없는 키(SMTP_HOST 등)가 있어도 에러 안 냄
     # hide_input_in_errors: 검증 에러에 입력값(DB 비밀번호 등)을 출력하지 않음
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 

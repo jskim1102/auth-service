@@ -93,7 +93,7 @@ async def signup(
 
     # 2) 유출됐거나 아이디·이메일이 들어간 비밀번호면 422
     await check_password(body.password, body.username, body.email)
-    # 정책 확인 뒤에 셈 → 거부된 비밀번호를 바꿔 가며 다시 시도해도 한도에 걸리지 않음
+    # 정책 확인 뒤에 셈 → 거부된 비밀번호를 바꿔 가며 다시 시도해도 주소 한도에 걸리지 않음
     limit_mail_request("signup", body.email)
 
     # 3) user + local identity + 인증 토큰을 한 txn으로 저장
@@ -126,7 +126,7 @@ def user_by_identifier(identifier: str):
     """로그인 identifier(email 또는 username)로 사용자를 찾는 SELECT 문을 만드는 함수"""
 
     # '@'가 있으면 email, 없으면 username 컬럼으로 조회 (username엔 '@'가 금지라 겹치지 않음)
-    # SELECT 문을 실행하지 않고 돌려줌 → 호출자가 .with_for_update() 등을 덧붙일 수 있음
+    # SELECT 문을 실행하지 않고 돌려줌 → 호출자가 .with_only_columns() 등을 덧붙일 수 있음
     column = User.email if "@" in identifier else User.username
     return select(User).where(column == identifier)
 
