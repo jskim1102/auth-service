@@ -443,7 +443,7 @@ class ExchangeIn(BaseModel):
 #   일시적으로 0 row → NoResultFound → 500 → 사용자가 토큰 없이 남음
 # - UPDATE ... RETURNING CTE와 users JOIN을 같은 문장에서 → 소비와 함께 사용자를 원자적으로 반환
 #   → 이긴 쪽이 자기 사용자를 놓칠 수 없음
-# - 결과: (user_id, email) 1 row, 조건 불일치면 0 row
+# - 결과: (user_id, email, email_verified_at) 1 row, 조건 불일치면 0 row
 _CONSUME_CODE_AND_USER = text(
     """
     WITH consumed AS (
@@ -451,21 +451,21 @@ _CONSUME_CODE_AND_USER = text(
         WHERE code_hash = :code_hash AND used = false AND expires_at > now()
         RETURNING user_id
     )
-    SELECT u.id AS user_id, u.email AS email
+    SELECT u.id AS user_id, u.email AS email, u.email_verified_at AS email_verified_at
     FROM users u JOIN consumed c ON u.id = c.user_id
     """
 )
 
 
 async def _consume_code_and_user(session: AsyncSession, code_hash: str):
-    """one-time code를 소비하고 그 사용자의 (user_id, email)을 돌려주는 함수, 쓸 수 없는 code면 None"""
+    """one-time code를 소비하고 그 사용자의 (user_id, email, email_verified_at)을 돌려주는 함수, 쓸 수 없는 code면 None"""
 
     # 원래 시도 + deadlock·serialization 재시도 1회, 그래도 실패하면 예외 그대로 (500)
     for attempt in range(2):
         try:
             row = (await session.execute(_CONSUME_CODE_AND_USER, {"code_hash": code_hash})).first()
             await session.commit()
-            return row  # (user_id, email) 또는 None
+            return row  # (user_id, email, email_verified_at) 또는 None
         except DBAPIError as exc:
             await session.rollback()
             if attempt == 0 and _is_retryable(exc):
@@ -487,9 +487,9 @@ async def exchange(
         # 정말로 무효·만료·사용됨 (또는 사용자 없는 code — 실제론 불가능) → 400
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired code")
 
-    user_id, email = row
-    # issue_access는 .id와 .email만 읽음 → DB에 붙지 않은 임시 User로 충분
-    access = issue_access(User(id=user_id, email=email))
+    user_id, email, email_verified_at = row
+    # issue_access는 이 세 값만 읽음 → DB에 붙지 않은 임시 User로 충분
+    access = issue_access(User(id=user_id, email=email, email_verified_at=email_verified_at))
     # 새 chain으로 refresh 발급 (INSERT + commit)
     refresh = await issue_refresh(session, user_id)
     _set_refresh_cookie(response, refresh)

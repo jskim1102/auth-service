@@ -71,12 +71,15 @@ def _kid() -> str:
 def issue_access(user) -> str:
     """로그인한 사용자에게 줄 access token(RS256 JWT)을 서명해 만드는 함수"""
 
-    # user는 .id와 .email만 읽음 → DB에 없는 임시 User 객체도 가능 (oauth exchange)
+    # user는 .id·.email·.email_verified_at만 읽음 → DB에 없는 임시 User 객체도 가능 (oauth exchange)
     # JWT의 claim은 누구나 읽을 수 있음 (서명은 위조·변조만 막음) → 비밀 정보는 넣지 않음
     now = int(time.time())
+    email = getattr(user, "email", None)  # SNS id-only면 None
     claims = {
         "sub": str(user.id),  # 사용자 id (문자열)
-        "email": getattr(user, "email", None),  # SNS id-only면 None
+        "email": email,
+        # 발급 시점의 값 → 인증을 마친 직후에는 갱신하거나 다시 로그인해야 True가 됨
+        "email_verified": bool(email and getattr(user, "email_verified_at", None)),
         "iat": now,  # 발급 시각 (UNIX 초)
         "exp": now + _access_ttl(),  # 만료 시각 (UNIX 초)
     }
