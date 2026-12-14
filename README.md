@@ -51,7 +51,8 @@ docker compose up -d
 | `CORS_ORIGINS` | 직접 입력 | API 호출을 허용할 브라우저 출처 |
 | `OAUTH_REDIRECT_BASE` | 직접 입력 | SNS 콜백의 기준 주소 |
 | `APP_BASE_URL` | 직접 입력 | 인증·비밀번호 재설정 메일의 기준 주소 |
-| `SMTP_HOST` · `SMTP_PORT` · `SMTP_STARTTLS` | 자동 | 메일 서버 (기본 Gmail) |
+| `SMTP_HOST` · `SMTP_PORT` | 자동 | 메일 서버 (기본 Gmail) |
+| `SMTP_TLS_MODE` | 자동 | 메일 암호화 방식 — `starttls`(587 포트) · `tls`(465 포트) · `none`(시험용) |
 | `SMTP_USER` · `SMTP_PASSWORD` · `SMTP_FROM` | 직접 입력 | 메일 계정 · 앱 비밀번호 · 발신 주소 |
 | `COOKIE_SECURE` | 자동 | HTTPS 전용 쿠키 사용 |
 | `FORWARDED_ALLOW_IPS` | 선택 | 실제 접속 IP를 전달하는 프록시의 IP·대역 |
@@ -62,6 +63,9 @@ docker compose up -d
 * `ALLOWED_REDIRECT_URIS`에 로그인 완료 화면 `<OAUTH_REDIRECT_BASE>/auth/callback` 등록
 * `CORS_ORIGINS`에는 경로 없이 스킴·호스트·포트만 입력하고, 여러 출처는 쉼표로 구분
 * 가입 인증 · 비밀번호 재설정 · 아이디 찾기 메일은 SMTP 로 실제 메일함에 발송 — SMTP 미입력 시 메일 미발송
+* 메일은 응답을 보낸 뒤 발송하므로 실패해도 화면에는 나타나지 않음 — auth 컨테이너 로그의 `email delivery failed`로 확인
+* **v1.3.0에서 올릴 때는 배포 전에 `.env`에 `SMTP_TLS_MODE` 추가 필수** — 없으면 서비스가 시작되지 않음. `SMTP_STARTTLS=true`였으면 `starttls` 입력
+* 기존 `SMTP_STARTTLS`는 더 이상 쓰지 않지만 배포가 안정될 때까지 남겨 둠 — v1.3.0으로 되돌렸을 때 이 값이 없으면 메일이 암호화 없이 전송됨
 * Gmail 은 2단계 인증 뒤 만든 앱 비밀번호(16자리)를 `SMTP_PASSWORD` 에 입력
 * HTTPS에서는 `COOKIE_SECURE=true` 유지
 

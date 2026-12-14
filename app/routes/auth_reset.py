@@ -4,7 +4,7 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import DBAPIError
@@ -70,7 +70,10 @@ class ResetIn(BaseModel):
 @router.post("/reset-request", status_code=status.HTTP_202_ACCEPTED)
 @limiter.limit(reset_limit)  # brute-force·스팸 방어 (F12), slowapi가 request 인자를 요구
 async def reset_request(
-    request: Request, body: ResetRequestIn, session: AsyncSession = Depends(get_session)
+    request: Request,
+    body: ResetRequestIn,
+    background_tasks: BackgroundTasks,
+    session: AsyncSession = Depends(get_session),
 ):
     """username 또는 email로 비밀번호 재설정 메일을 요청하는 엔드포인트"""
     user = await session.scalar(user_by_identifier(body.identifier))
@@ -89,8 +92,8 @@ async def reset_request(
             )
         )
         await session.commit()
-        # 2) 원문 토큰을 메일로 발송 — 응답 전에 await (실패하면 500, 토큰 row는 이미 commit됨)
-        await send_reset_email(user.email, raw_token)
+        # 2) 원문 토큰은 응답을 보낸 뒤 메일로 발송 → 메일 서버 장애가 응답에 영향을 주지 않음
+        background_tasks.add_task(send_reset_email, user.email, raw_token)
         return {"message": f"A reset email has been sent to {_mask_email(user.email)}."}
 
     return _GENERIC_ACCEPTED

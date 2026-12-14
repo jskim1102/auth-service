@@ -108,7 +108,6 @@ async def test_username_email_body_carries_username(monkeypatch):
     monkeypatch.setenv("SMTP_PORT", "1025")
     monkeypatch.setenv("SMTP_FROM", "no-reply@auth.local")
     monkeypatch.delenv("SMTP_USER", raising=False)
-    monkeypatch.setenv("SMTP_STARTTLS", "false")
 
     captured = {}
 

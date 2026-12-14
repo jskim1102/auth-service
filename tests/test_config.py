@@ -9,6 +9,7 @@ VALID_ENV = {
     "DATABASE_URL": "postgresql+asyncpg://postgres:postgres@postgres:5432/auth",
     "ALLOWED_REDIRECT_URIS": "http://localhost:5176/auth/callback,https://app.example.com/cb",
     "CORS_ORIGINS": "http://localhost:5176,https://app.example.com",
+    "SMTP_TLS_MODE": "starttls",
 }
 
 
@@ -18,11 +19,12 @@ def _build():
     return Settings(_env_file=None)
 
 
-def test_loads_all_three_keys_from_env(monkeypatch):
+def test_loads_required_keys_from_env(monkeypatch):
     for k, v in VALID_ENV.items():
         monkeypatch.setenv(k, v)
     s = _build()
     assert s.DATABASE_URL == VALID_ENV["DATABASE_URL"]
+    assert s.SMTP_TLS_MODE == VALID_ENV["SMTP_TLS_MODE"]
 
 
 def test_lists_parse_to_multiple_entries(monkeypatch):
@@ -44,6 +46,22 @@ def test_missing_key_raises_no_fallback(monkeypatch, missing):
     monkeypatch.delenv(missing, raising=False)
     with pytest.raises(ValidationError):
         _build()
+
+
+@pytest.mark.parametrize("value", [None, "", "true", "ssl"])
+def test_tls_mode_error_names_key_without_leaking_other_settings(monkeypatch, value):
+    """SMTP_TLS_MODE가 없거나 잘못되면 시작하지 않고, 오류에 다른 설정값이 나오지 않는지 확인"""
+    for k, v in VALID_ENV.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://postgres:db-secret@postgres:5432/auth")
+    if value is None:
+        monkeypatch.delenv("SMTP_TLS_MODE")
+    else:
+        monkeypatch.setenv("SMTP_TLS_MODE", value)
+    with pytest.raises(ValidationError) as error:
+        _build()
+    assert "SMTP_TLS_MODE" in str(error.value)
+    assert "db-secret" not in str(error.value)
 
 
 def test_test_database_url_is_not_part_of_settings(monkeypatch):

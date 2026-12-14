@@ -9,7 +9,7 @@ from sqlalchemy import pool
 from alembic import context
 
 # models를 import해 모든 테이블을 Base.metadata에 등록 (autogenerate 비교 대상 + target_metadata)
-# app.db를 import하면 Settings도 로딩됨 → 필수 설정 3개가 모두 있어야 실행됨
+# app.db를 import하면 Settings도 로딩됨 → 필수 설정 4개가 모두 있어야 실행됨
 from app.db import Base
 from app import models  # noqa: F401  (import 부수효과: 테이블 등록 — 처음 4개, 지금은 7개)
 
