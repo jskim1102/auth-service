@@ -19,7 +19,7 @@ class _SlidingWindow:
     # slowapi의 고정 구간은 경계 앞뒤로 한도의 두 배까지 통과시킴 → 요청 시각을 보관해 직접 셈
     # 횟수는 메모리에 저장 → 재시작하면 초기화, 여러 worker·replica 간 공유 안 됨 (slowapi와 같음)
     def __init__(self, name: str, default: str):
-        """env에서 한도(예: "5/hour")를 읽는 생성자"""
+        """env에서 한도(예: "20/hour")를 읽는 생성자"""
         value = read_limit(name, default)
         items = parse_many(value)
         if len(items) != 1:
@@ -49,7 +49,8 @@ class _SlidingWindow:
 
 
 _ip_window = _SlidingWindow("RATE_LIMIT_MAIL_IP", "20/hour")
-_address_window = _SlidingWindow("RATE_LIMIT_MAIL_ADDRESS", "5/hour")
+# 기간이 재설정 링크 수명(RESET_TTL, 기본 30분)보다 길면, 링크는 만료됐는데 새 메일도 못 받는 시간이 생김
+_address_window = _SlidingWindow("RATE_LIMIT_MAIL_ADDRESS", "10/30minute")
 
 
 def _too_many() -> HTTPException:

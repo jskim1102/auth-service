@@ -15,13 +15,14 @@ from app.models import PasswordReset, User
 from app.routes import auth_email, auth_find, auth_local, auth_reset, oauth
 from app.security import mail_limits
 from app.security.hashing import hash_password
-from app.security.middleware import read_limit
+from app.security.middleware import limiter, read_limit
 from tests.test_migration import _async_test_url
 
 PROXY = "10.0.0.2"
 EMAIL = "owner@example.com"
 USERNAME = "limit-owner"
-HOUR = 3600
+LIMIT = 10  # 같은 주소로 보내는 메일의 기본 한도
+WINDOW = 30 * 60
 
 
 @pytest_asyncio.fixture
@@ -95,81 +96,93 @@ def _find(client, email, **kwargs):
 
 
 @pytest.mark.parametrize("request_mail", [_resend, _reset, _find])
-async def test_sixth_mail_to_same_address_is_rejected(client, smtp_outbox, request_mail):
+async def test_mail_over_address_limit_is_rejected(client, smtp_outbox, request_mail):
     """대소문자를 바꿔도 같은 주소로 세고, 다른 주소에는 영향이 없는지 확인"""
-    for _ in range(5):
+    for _ in range(LIMIT):
         assert (await request_mail(client, EMAIL)).status_code == 202
     for address in (EMAIL, EMAIL.upper()):
         rejected = await request_mail(client, address)
         assert (rejected.status_code, rejected.json()) == (429, {"detail": "rate limit exceeded"})
-    assert len(smtp_outbox) == 5
+    assert len(smtp_outbox) == LIMIT
     assert (await request_mail(client, "other@example.com")).status_code == 202
 
 
 @pytest.mark.parametrize("request_mail", [_resend, _reset, _find])
 async def test_limit_does_not_reveal_account(client, request_mail):
     """계정이 없는 주소도 같은 횟수에서 거부되는지 확인"""
-    known = [(await request_mail(client, EMAIL)).status_code for _ in range(7)]
-    unknown = [(await request_mail(client, "missing@example.com")).status_code for _ in range(7)]
-    assert known == unknown == [202] * 5 + [429] * 2
+    known = [(await request_mail(client, EMAIL)).status_code for _ in range(LIMIT + 2)]
+    limiter.reset()  # IP별 분당 한도에 먼저 걸리지 않게 함
+    unknown = [(await request_mail(client, "missing@example.com")).status_code for _ in range(LIMIT + 2)]
+    assert known == unknown == [202] * LIMIT + [429] * 2
 
 
 async def test_signup_mail_to_same_mailbox_is_limited(client, smtp_outbox):
     """대소문자만 다른 주소로 여러 번 가입해 한 메일함에 메일을 몰아 보낼 수 없는지 확인"""
-    addresses = ["mailbox@e.com", "Mailbox@e.com", "mAilbox@e.com", "maIlbox@e.com", "maiLbox@e.com", "mailBox@e.com"]
+    name = "mailboxowner"
+    addresses = [f"{name[:n]}{name[n].upper()}{name[n + 1:]}@e.com" for n in range(LIMIT + 1)]
     codes = [(await _signup(client, a, f"bomber-{n}")).status_code for n, a in enumerate(addresses)]
-    assert codes == [201] * 5 + [429]
-    assert len(smtp_outbox) == 5
+    assert codes == [201] * LIMIT + [429]
+    assert len(smtp_outbox) == LIMIT
 
 
 async def test_rejected_passwords_do_not_use_up_signup(client):
     """비밀번호가 거부된 가입은 주소 한도에 세지 않는지 확인"""
-    for _ in range(6):
+    for _ in range(LIMIT + 1):
         assert (await _signup(client, "new@e.com", "new-user", "new-user-pass")).status_code == 422
     assert (await _signup(client, "new@e.com", "new-user")).status_code == 201
 
 
 async def test_resend_does_not_block_signup(client):
-    """남이 재발송을 다섯 번 요청해도 그 주소의 주인이 가입할 수 있는지 확인"""
-    for _ in range(6):
+    """남이 재발송 한도를 다 써도 그 주소의 주인이 가입할 수 있는지 확인"""
+    for _ in range(LIMIT + 1):
         await _resend(client, "new@e.com")
     assert (await _signup(client, "new@e.com", "new-user")).status_code == 201
 
 
 async def test_window_slides_instead_of_resetting(client, clock):
-    """구간 경계 앞뒤로 몰아 보내도 어느 1시간이든 5통을 넘지 않고, 거부된 요청은 세지 않는지 확인"""
+    """구간 경계 앞뒤로 몰아 보내도 어느 30분이든 한도를 넘지 않고, 거부된 요청은 세지 않는지 확인"""
     async def codes(count):
         """아이디 찾기를 count번 요청한 상태 코드 목록을 받는 함수"""
         return [(await _find(client, EMAIL)).status_code for _ in range(count)]
 
     start = clock.now
     assert await codes(1) == [202]
-    clock.now = start + HOUR - 1
-    assert await codes(5) == [202] * 4 + [429]
-    clock.now = start + HOUR  # 첫 요청 하나만 1시간이 지남
+    clock.now = start + WINDOW - 1
+    assert await codes(LIMIT) == [202] * (LIMIT - 1) + [429]
+    limiter.reset()  # IP별 분당 한도에 먼저 걸리지 않게 함
+    clock.now = start + WINDOW  # 첫 요청 하나만 30분이 지남
     assert await codes(2) == [202, 429]
-    clock.now = start + 2 * HOUR - 1  # 네 건이 1시간이 지남
-    assert await codes(5) == [202] * 4 + [429]
+    clock.now = start + 2 * WINDOW - 1  # 첫 요청 다음의 아홉 건이 30분이 지남
+    assert await codes(LIMIT) == [202] * (LIMIT - 1) + [429]
 
 
 async def test_expired_addresses_are_forgotten(client, clock):
     for n in range(10):
         await _find(client, f"someone-{n}@e.com")
-    clock.now += HOUR
+    clock.now += WINDOW
     await _find(client, EMAIL)
     assert len(mail_limits._address_window._hits) == 1
 
 
 async def test_reset_by_username_hides_delivery_limit(client, factory, smtp_outbox):
     """이메일로 한도를 채운 뒤 아이디로 요청하면, 응답은 평소와 같고 메일만 보내지 않는지 확인"""
-    for _ in range(5):
+    for _ in range(LIMIT):
         usual = await _reset(client, EMAIL)
     limited = await _reset(client, USERNAME)
     assert (limited.status_code, limited.content) == (usual.status_code, usual.content)
-    assert len(smtp_outbox) == 5
+    assert len(smtp_outbox) == LIMIT
     # 토큰은 평소처럼 저장해 응답 시간 차이를 줄임
     async with factory() as s:
-        assert await s.scalar(select(func.count()).select_from(PasswordReset)) == 6
+        assert await s.scalar(select(func.count()).select_from(PasswordReset)) == LIMIT + 1
+
+
+async def test_new_reset_mail_is_sent_once_links_expire(client, clock, smtp_outbox):
+    """한도를 다 써도, 받은 링크가 만료될 때는 새 메일을 받을 수 있는지 확인"""
+    for _ in range(LIMIT):
+        await _reset(client, EMAIL)
+    clock.now += auth_reset.DEFAULT_RESET_TTL
+    assert (await _reset(client, USERNAME)).status_code == 202
+    assert len(smtp_outbox) == LIMIT + 1
 
 
 def _mixed(client, n, **kwargs):
