@@ -82,13 +82,10 @@ async def signup(
 
     # 1) 중복 사전 확인 (email 또는 username)
     #    409 자체가 "이 email/username은 가입돼 있음"을 알려 줌 → 가입 화면 특성상 감수하는 정보 노출
-    existing = (
-        await session.execute(
-            select(User).where(
-                (User.email == body.email) | (User.username == body.username)
-            )
-        )
-    ).scalar_one_or_none()
+    #    email과 username이 서로 다른 계정과 겹치면 2 row → 하나만 있어도 충분하므로 limit(1)
+    existing = await session.scalar(
+        select(User.id).where((User.email == body.email) | (User.username == body.username)).limit(1)
+    )
     if existing is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "email or username already registered")
     await session.rollback()  # 유출 조회와 해싱을 하는 동안 DB 연결을 잡지 않음
