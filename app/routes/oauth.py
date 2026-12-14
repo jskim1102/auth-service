@@ -154,10 +154,19 @@ async def authorize(
     if prov.scope:
         params["scope"] = prov.scope
 
-    if provider == "naver" and reprompt:
+    # 계정 다시 고르기 — 없으면 브라우저에 남은 provider 로그인(예: 1번 계정)으로 묻지 않고 바로 돌아옴
+    #   → 우리 서비스에서 로그아웃한 뒤 2번 계정으로 들어갈 수 없음 (2026-12-14)
+    #   구글·깃허브: prompt=select_account — 계정 선택 화면
+    #   카카오: prompt=login — 늘 카카오 로그인 화면 (select_account는 세션이 있으면 자동 로그인할 수 있음)
+    #   네이버: 계정 선택이 없음 → auth_type=reauthenticate — 늘 아이디·비밀번호 다시 입력
+    if provider in ("google", "github"):
+        params["prompt"] = "select_account"
+    elif provider == "kakao":
+        params["prompt"] = "login"
+    elif provider == "naver":
         # 네이버는 프로필 항목 선택에 scope를 무시하고, 사용자가 예전에 거부한 걸 기억함
-        # 문서화된 reprompt 모드가 1회성 복구 경로
-        params["auth_type"] = "reprompt"
+        # 문서화된 reprompt 모드가 1회성 복구 경로 — auth_type은 값 하나라 복구 때는 reprompt만 보냄
+        params["auth_type"] = "reprompt" if reprompt else "reauthenticate"
 
     consent_url = f"{prov.authorize_url}?{urlparse.urlencode(params)}"
 

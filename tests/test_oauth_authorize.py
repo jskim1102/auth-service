@@ -103,9 +103,28 @@ async def test_authorize_naver_can_request_profile_reconsent(client, factory):
     qs = up.parse_qs(up.urlparse(resp.headers["location"]).query)
     assert qs.get("auth_type") == ["reprompt"]
 
+    # 평소 로그인은 재인증 — 네이버엔 계정 선택이 없어서 아이디·비밀번호를 다시 받아야 다른 계정으로 들어감
     normal = await client.get("/auth/oauth/naver/authorize", follow_redirects=False)
     normal_qs = up.parse_qs(up.urlparse(normal.headers["location"]).query)
-    assert "auth_type" not in normal_qs
+    assert normal_qs.get("auth_type") == ["reauthenticate"]
+
+
+@pytest.mark.parametrize(
+    "provider, key, value",
+    [
+        ("google", "prompt", "select_account"),
+        ("github", "prompt", "select_account"),
+        ("kakao", "prompt", "login"),
+        ("naver", "auth_type", "reauthenticate"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_authorize_lets_user_pick_another_account(client, factory, provider, key, value):
+    # 로그아웃 뒤 다시 로그인할 때 브라우저에 남은 provider 로그인(1번 계정)으로 바로 넘어가지 않게
+    # 계정 선택(또는 다시 로그인)을 provider에 요청해야 함
+    resp = await client.get(f"/auth/oauth/{provider}/authorize", follow_redirects=False)
+    qs = up.parse_qs(up.urlparse(resp.headers["location"]).query)
+    assert qs.get(key) == [value]
 
 
 @pytest.mark.asyncio
