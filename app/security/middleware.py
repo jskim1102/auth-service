@@ -67,11 +67,14 @@ def trusted_proxies() -> list[str]:
             "RATE_LIMIT_MAIL_IP and RATE_LIMIT_OAUTH are not applied"
         )
     for proxy in proxies:
+        # uvicorn은 잘못된 값을 경고 없이 무시함
         try:
-            ipaddress.ip_network(proxy)
+            network = ipaddress.ip_network(proxy)
         except ValueError as exc:
-            # uvicorn은 잘못된 값을 경고 없이 무시하고, "*"면 누구나 IP를 속일 수 있음
             raise ValueError(f"FORWARDED_ALLOW_IPS: invalid IP or CIDR {proxy!r}") from exc
+        # 모든 주소를 믿으면 누구나 IP를 속일 수 있음 ("*"는 위에서 거부됨)
+        if network.prefixlen == 0:
+            raise ValueError(f"FORWARDED_ALLOW_IPS: {proxy!r} trusts every address")
     return proxies
 
 

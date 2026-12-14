@@ -68,12 +68,19 @@ def test_missing_proxy_setting_warns(monkeypatch, caplog, value):
     assert "FORWARDED_ALLOW_IPS" in caplog.text
 
 
-# uvicorn은 아래 값을 경고 없이 무시하거나("127.0.0.1/8") 모든 주소를 믿음("*")
-@pytest.mark.parametrize("value", ["*", "nginx", "127.0.0.1/8", "10.0.0.2,bad"])
-def test_invalid_proxy_setting_stops_startup(monkeypatch, value):
+# uvicorn은 아래 값을 경고 없이 무시하거나("127.0.0.1/8") 모든 주소를 믿음("*", "0.0.0.0/0")
+@pytest.mark.parametrize("value", ["*", "0.0.0.0/0", "::/0", "nginx", "127.0.0.1/8", "10.0.0.2,bad"])
+def test_invalid_proxy_setting_is_rejected(monkeypatch, value):
     monkeypatch.setenv("FORWARDED_ALLOW_IPS", value)
     with pytest.raises(ValueError, match="FORWARDED_ALLOW_IPS"):
         trusted_proxies()
+
+
+def test_invalid_proxy_setting_stops_startup(monkeypatch):
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
+    result = subprocess.run([sys.executable, "-c", "import app.main"], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "FORWARDED_ALLOW_IPS" in result.stderr.splitlines()[-1]
 
 
 async def test_db_error_message_hides_parameters():

@@ -80,14 +80,28 @@ docker compose up -d
 # 실제 접속 IP와 보안 로그
 
 * 프록시 뒤에서는 모든 사용자가 프록시 IP 하나로 보이므로, `FORWARDED_ALLOW_IPS`에 프록시 주소를 넣어야 IP별 요청 한도와 로그가 사용자별로 구분됨
-* 값은 auth 컨테이너에 직접 접속하는 프록시의 주소 — 이 Compose의 nginx라면 아래 명령으로 나오는 네트워크 대역
+* 값은 auth 컨테이너에 직접 접속하는 프록시의 주소 — 이 Compose의 nginx라면 아래처럼 주소를 고정한 뒤 `.env`에 `FORWARDED_ALLOW_IPS=172.30.99.10` 입력
 
-```bash
-docker network inspect auth-service_default --format '{{(index .IPAM.Config 0).Subnet}}'
+```yaml
+# docker-compose.override.yml (docker-compose.yml과 같은 폴더에 새로 만듦, 대역은 서버에서 쓰지 않는 값으로)
+services:
+  frontend:
+    networks:
+      default:
+        ipv4_address: 172.30.99.10
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24
 ```
 
-* 입력한 주소에서 온 요청은 IP를 마음대로 지정할 수 있으므로, 프록시가 쓰는 주소만 입력하고 그 네트워크에 다른 서비스를 두지 않음
-* IP·CIDR 형식이 아닌 값과 `*`는 시작 오류 — `*`는 누구나 IP를 속일 수 있음
+* 이미 실행 중이었으면 `docker compose down` 뒤 `docker compose up -d`로 네트워크를 다시 만들어야 적용됨 (`-v`를 붙이면 DB까지 삭제되므로 주의)
+* 주소를 고정하지 않으면 컨테이너나 네트워크를 다시 만들 때 주소가 바뀔 수 있고, 바뀌면 모든 사용자가 nginx IP 하나로 집계되어 IP 한도를 함께 쓰게 됨
+* 네트워크 대역 전체를 입력하지 않음 — Docker는 IPv6 접속과 서버 안의 `localhost` 접속을 게이트웨이 주소(`172.30.99.1`)로 바꿔 전달하므로, 대역을 믿으면 그 접속자가 IP를 속여 한도를 피할 수 있음
+* IPv6로 직접 접속한 사용자는 모두 게이트웨이 주소 하나로 집계되어 IP 한도를 함께 씀 — 앞단에 프록시가 없으면 서버 도메인에 IPv6 주소(AAAA)를 등록하지 않음
+* 서버에 직접 설치한 프록시가 `localhost`로 연결하면 게이트웨이 주소로 보임 — 이 주소도 함께 입력하되, 먼저 `docker-compose.yml`의 두 포트를 서버 안에서만 접속할 수 있게 바꿈 (예: `"127.0.0.1:${FRONTEND_PORT}:80"`). 방화벽(ufw)만으로는 Docker가 공개한 포트의 IPv4 접속이 막히지 않음
+* IP·CIDR 형식이 아닌 값과 `*`, `0.0.0.0/0`은 시작 오류 — 누구나 IP를 속일 수 있음
 * 앞단에 프록시가 더 있으면 각 프록시가 `X-Forwarded-For`를 이어서 전달해야 하며, 그 프록시의 주소도 함께 입력
 * 적용 후 `docker compose logs auth`에서 `login_failed`의 `ip`가 접속한 PC마다 다른지 확인
 
