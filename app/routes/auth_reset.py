@@ -110,6 +110,9 @@ async def reset(request: Request, body: ResetIn, session: AsyncSession = Depends
         )
         .values(used=True)
         .returning(PasswordReset.user_id)
+        # 지우면 안 됨: 기본값이면 SQLAlchemy가 RETURNING에 id를 덧붙이고, 동시 요청이 겹칠 때
+        # user_id 자리에 id를 돌려줄 수 있음 → 다른 사용자의 비밀번호가 바뀜
+        .execution_options(synchronize_session=False)
     )
     for attempt in range(2):  # 원래 시도 + deadlock·serialization 재시도 1회
         try:

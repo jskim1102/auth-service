@@ -63,6 +63,8 @@ async def _consume_state(session: AsyncSession, state_hash: str, provider: str, 
         )
         .values(used=True)
         .returning(OAuthState.code_verifier)
+        # 지우면 안 됨: 동시 요청이 겹칠 때 verifier 자리에 id를 돌려줄 수 있음 (auth_reset.reset 참고)
+        .execution_options(synchronize_session=False)
     )
 
     # 원래 시도 + deadlock·serialization 재시도 1회 (#10/#15 계열)

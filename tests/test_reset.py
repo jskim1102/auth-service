@@ -275,6 +275,41 @@ async def test_concurrent_reset_consumes_token_exactly_once(factory):
     assert row.used is True
 
 
+async def test_overlapping_resets_change_only_the_token_owner(client, factory):
+    """첫 재설정이 DB를 기다리는 동안 다른 재설정이 먼저 끝나도, 그 뒤까지 토큰 주인의 비밀번호만 바뀌는지 확인"""
+    # SQLAlchemy는 같은 문장의 첫 실행이 끝나기 전에 온 두 번째 실행의 결과 열 위치를 잘못 계산해 캐시할 수 있음
+    # → user_id 대신 password_resets.id가 반환되면 그 번호의 다른 사용자 비밀번호가 바뀜
+    users = {}
+    for name in ("waiting", "overtaking", "later"):
+        email, raw = await _make_user_with_token(factory, email=f"{name}@example.com")
+        users[name] = (email, raw)
+    # 토큰 row 번호가 우연히 주인의 번호와 같으면 문제가 가려짐
+    async with factory() as s:
+        await s.execute(text("UPDATE password_resets SET id = id + 1000000"))
+        await s.commit()
+
+    def reset_password(name):
+        """그 사용자의 토큰으로 재설정하는 요청을 만드는 함수"""
+        return client.post("/auth/password/reset", json={"token": users[name][1], "new_password": f"New-{name}!"})
+
+    async with factory() as blocking:
+        await blocking.execute(
+            select(PasswordReset).where(PasswordReset.token_hash == _hash(users["waiting"][1])).with_for_update()
+        )
+        waiting = asyncio.create_task(reset_password("waiting"))
+        async with asyncio.timeout(5), factory() as s:
+            while not await s.scalar(text("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted)")):
+                await asyncio.sleep(0.01)
+        await reset_password("overtaking")
+    await waiting
+    await reset_password("later")
+
+    async with factory() as s:
+        hashes = dict((await s.execute(select(User.email, User.password_hash))).all())
+    changed = {name: verify_password(f"New-{name}!", hashes[email]) for name, (email, _) in users.items()}
+    assert changed == {"waiting": True, "overtaking": True, "later": True}
+
+
 async def test_successful_reset_is_logged(client, factory, security_events):
     email, raw = await _make_user_with_token(factory)
     async with factory() as s:
