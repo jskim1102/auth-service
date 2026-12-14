@@ -13,7 +13,7 @@ from app.models import AuthIdentity, User
 from app.refresh import issue_refresh, revoke_session
 from app.routes.auth_email import issue_verification
 from app.security.events import log_event
-from app.security.hashing import hash_password, verify_password
+from app.security.hashing import hash_password_async, verify_password_async
 from app.security.middleware import limiter, login_limit
 from app.tokens import issue_access
 
@@ -90,12 +90,13 @@ async def signup(
     ).scalar_one_or_none()
     if existing is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "email or username already registered")
+    await session.rollback()  # 해싱하는 동안 DB 연결을 잡지 않음
 
     # 2) user + local identity + 인증 토큰을 한 txn으로 저장
     user = User(
         email=body.email,
         username=body.username,
-        password_hash=hash_password(body.password),
+        password_hash=await hash_password_async(body.password),
     )
     session.add(user)
     try:
@@ -138,16 +139,30 @@ async def login(
     """email 또는 username과 비밀번호로 로그인해 access token과 refresh token을 받는 엔드포인트"""
 
 
-    # 1) 사용자 조회 + 공유 row lock (FOR SHARE)
+    # 1) 비밀번호 해시 조회 — 계산하는 동안 DB 연결과 lock을 잡지 않음
+    account = (
+        await session.execute(
+            user_by_identifier(body.identifier).with_only_columns(User.id, User.password_hash)
+        )
+    ).first()
+    await session.rollback()
+
+    # 2) 비밀번호 확인 후 사용자 조회 + 공유 row lock (FOR SHARE)
     #    이 lock을 지우면 안 됨: 비밀번호 재설정이 비밀번호를 바꾸기 전에 이 로그인의 refresh 발급을 끝내기 위함
     #    → 재설정의 UPDATE(users row lock)와 직렬화 → 옛 비밀번호로 막 로그인한 세션이 재설정 뒤에 살아남지 않음
-    user = await session.scalar(user_by_identifier(body.identifier).with_for_update(read=True))
+    #    password_hash 조건: 확인하는 사이 재설정이 먼저 끝났으면 0 row → 로그인 거부
+    user = None
+    if account and account.password_hash and await verify_password_async(body.password, account.password_hash):
+        user = await session.scalar(
+            select(User)
+            .where(User.id == account.id, User.password_hash == account.password_hash)
+            .with_for_update(read=True)
+        )
 
-    # 2) 비밀번호 확인
     #    user enumeration이란: 응답 차이로 "이 계정이 존재하는지"를 알아내는 것 (공격 대상 목록 수집에 쓰임)
     #    → 없는 사용자와 틀린 비밀번호에 같은 401을 줌
-    if user is None or user.password_hash is None or not verify_password(body.password, user.password_hash):
-        log_event("login_failed", request, user.id if user else None)
+    if user is None:
+        log_event("login_failed", request, account.id if account else None)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
 
     # 3) 토큰 발급: access(JWT, DB 저장 없음) + refresh(새 chain, INSERT + commit → FOR SHARE lock 해제)

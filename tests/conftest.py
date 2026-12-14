@@ -41,6 +41,14 @@ def smtp_outbox(monkeypatch):
     return messages
 
 
+@pytest.fixture(autouse=True)
+def _reset_rate_limits():
+    """앞 테스트의 요청 횟수가 이어져 429가 나지 않게 하는 fixture"""
+    from app.security.middleware import limiter
+
+    limiter.reset()
+
+
 @pytest.fixture
 def security_events():
     """기록된 보안 이벤트를 dict로 모으기 위한 fixture"""

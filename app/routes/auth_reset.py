@@ -17,7 +17,7 @@ from app.refresh import _is_retryable  # deadlock·serialization SQLSTATE 판정
 from app.routes.auth_local import user_by_identifier
 from app.security.events import log_event
 from app.security.middleware import limiter, reset_limit
-from app.security.hashing import hash_password
+from app.security.hashing import hash_password_async
 
 router = APIRouter(prefix="/auth/password", tags=["auth"])
 
@@ -100,14 +100,22 @@ async def reset_request(
 async def reset(request: Request, body: ResetIn, session: AsyncSession = Depends(get_session)):
     """메일로 받은 재설정 토큰으로 새 비밀번호를 설정하는 엔드포인트"""
 
+    usable = (
+        PasswordReset.token_hash == _hash(body.token),
+        PasswordReset.used.is_(False),
+        PasswordReset.expires_at > func.now(),
+    )
+    # 쓸 수 없는 토큰이면 해싱 전에 거부, 해싱하는 동안에는 DB 연결을 잡지 않음
+    found = (await session.execute(select(PasswordReset.id).where(*usable))).first()
+    await session.rollback()
+    if found is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired reset token")
+    password_hash = await hash_password_async(body.new_password)
+
     # 토큰 소비 문: 조건부 UPDATE ... RETURNING → 같은 토큰으로 동시에 와도 하나만 user_id를 받음
     consume = (
         update(PasswordReset)
-        .where(
-            PasswordReset.token_hash == _hash(body.token),
-            PasswordReset.used.is_(False),
-            PasswordReset.expires_at > func.now(),
-        )
+        .where(*usable)
         .values(used=True)
         .returning(PasswordReset.user_id)
         # 지우면 안 됨: 기본값이면 SQLAlchemy가 RETURNING에 id를 덧붙이고, 동시 요청이 겹칠 때
@@ -130,7 +138,7 @@ async def reset(request: Request, body: ResetIn, session: AsyncSession = Depends
                 await session.execute(
                     update(User).where(User.id == user_id)
                     .values(
-                        password_hash=hash_password(body.new_password),
+                        password_hash=password_hash,
                         email_verified_at=func.coalesce(
                             User.email_verified_at, case((User.email.is_not(None), func.now()))
                         ),
