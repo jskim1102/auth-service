@@ -6,7 +6,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -216,3 +216,36 @@ async def test_concurrent_reuse_burn_never_raises_dbapi_deadlock(factory, user):
                 )
             ).scalars().all()
         assert all(r.revoked for r in rows)
+
+
+async def test_reuse_revokes_successor_committed_while_revoke_waits(factory, user, monkeypatch):
+    """chain revoke가 rotation의 row lock을 기다리는 사이 commit된 후속 토큰도 revoke되는지 확인"""
+    async with factory() as s:
+        first = await issue_refresh(s, user.id)
+        second = await rotate_refresh(s, first)
+
+    async def replay_first():
+        """이미 교체된 첫 토큰을 다시 제시하는 함수"""
+        async with factory() as s:
+            with pytest.raises(RefreshError):
+                await rotate_refresh(s, first)
+
+    async with factory() as rotating:
+        commit = rotating.commit
+        monkeypatch.setattr(rotating, "commit", rotating.flush)  # commit 대신 flush → rotation의 row lock 유지
+        successor = await rotate_refresh(rotating, second)
+        # 이 연결(rotating)이 막고 있는 다른 backend가 있는지 = chain revoke가 lock 대기 중인지
+        waiting = text("""
+            SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+        """)
+        replay = asyncio.create_task(replay_first())
+        try:
+            async with asyncio.timeout(5):
+                while not await rotating.scalar(waiting):
+                    await asyncio.sleep(0.01)
+        finally:
+            await commit()
+            await replay
+
+    assert (await _row(factory, successor)).revoked is True

@@ -47,13 +47,15 @@ def _is_retryable(exc: DBAPIError) -> bool:
 async def _revoke_chain(session: AsyncSession, chain_id) -> None:
     """reuse detection 시 rotation family 전체를 revoke하기 위한 함수 — idempotent, deadlock에 강함 (#10)
     """
+    active = (RefreshToken.chain_id == chain_id, RefreshToken.revoked.is_(False))
     for attempt in range(2):  # 원래 시도 + 재시도 1회
         try:
-            await session.execute(
-                update(RefreshToken)
-                .where(RefreshToken.chain_id == chain_id)
-                .values(revoked=True)
-            )
+            while True:
+                await session.execute(update(RefreshToken).where(*active).values(revoked=True))
+                # UPDATE가 lock을 기다리는 사이 commit된 rotation의 새 토큰은 이번 UPDATE에서 빠짐
+                # → 새 문장으로 남은 활성 토큰을 다시 확인하고, 없을 때까지 반복 (auth_reset.reset과 같은 방식)
+                if await session.scalar(select(RefreshToken.id).where(*active).limit(1)) is None:
+                    break
             await session.commit()
             return
         except DBAPIError as exc:
