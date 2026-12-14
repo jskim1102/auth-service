@@ -55,9 +55,12 @@ def _no_breach_lookup(monkeypatch):
 @pytest.fixture(autouse=True)
 def _reset_rate_limits():
     """앞 테스트의 요청 횟수가 이어져 429가 나지 않게 하는 fixture"""
+    from app.security import mail_limits
     from app.security.middleware import limiter
 
     limiter.reset()
+    mail_limits._ip_window._hits.clear()
+    mail_limits._address_window._hits.clear()
 
 
 @pytest.fixture

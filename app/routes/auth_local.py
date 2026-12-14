@@ -14,6 +14,7 @@ from app.refresh import issue_refresh, revoke_session
 from app.routes.auth_email import issue_verification
 from app.security.events import log_event
 from app.security.hashing import hash_password_async, verify_password_async
+from app.security.mail_limits import limit_mail_ip, limit_mail_request
 from app.security.middleware import limiter, login_limit
 from app.security.password_policy import check_password
 from app.tokens import issue_access
@@ -74,7 +75,7 @@ class LogoutIn(BaseModel):
 
 
 # POST /auth/signup
-@router.post("/signup", status_code=status.HTTP_201_CREATED)
+@router.post("/signup", status_code=status.HTTP_201_CREATED, dependencies=[Depends(limit_mail_ip)])
 async def signup(
     body: SignupIn, background_tasks: BackgroundTasks, session: AsyncSession = Depends(get_session)
 ):
@@ -92,6 +93,8 @@ async def signup(
 
     # 2) 유출됐거나 아이디·이메일이 들어간 비밀번호면 422
     await check_password(body.password, body.username, body.email)
+    # 정책 확인 뒤에 셈 → 거부된 비밀번호를 바꿔 가며 다시 시도해도 한도에 걸리지 않음
+    limit_mail_request("signup", body.email)
 
     # 3) user + local identity + 인증 토큰을 한 txn으로 저장
     user = User(

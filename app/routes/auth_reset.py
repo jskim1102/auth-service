@@ -16,6 +16,7 @@ from app.models import PasswordReset, RefreshToken, User
 from app.refresh import _is_retryable  # deadlock·serialization SQLSTATE 판정의 기준 함수 (#10)
 from app.routes.auth_local import user_by_identifier
 from app.security.events import log_event
+from app.security.mail_limits import allow_reset_delivery, limit_mail_ip, limit_mail_request
 from app.security.middleware import limiter, reset_limit
 from app.security.hashing import hash_password_async
 from app.security.password_policy import check_password
@@ -67,7 +68,7 @@ class ResetIn(BaseModel):
 
 
 # POST /auth/password/reset-request
-@router.post("/reset-request", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/reset-request", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(limit_mail_ip)])
 @limiter.limit(reset_limit)  # brute-force·스팸 방어 (F12), slowapi가 request 인자를 요구
 async def reset_request(
     request: Request,
@@ -76,6 +77,7 @@ async def reset_request(
     session: AsyncSession = Depends(get_session),
 ):
     """username 또는 email로 비밀번호 재설정 메일을 요청하는 엔드포인트"""
+    limit_mail_request("reset", body.identifier)
     user = await session.scalar(user_by_identifier(body.identifier))
 
     # 실제 계정이고 email이 있을 때만 토큰 + 메일 + 마스킹 힌트, 아니면 _GENERIC_ACCEPTED
@@ -93,7 +95,9 @@ async def reset_request(
         )
         await session.commit()
         # 2) 원문 토큰은 응답을 보낸 뒤 메일로 발송 → 메일 서버 장애가 응답에 영향을 주지 않음
-        background_tasks.add_task(send_reset_email, user.email, raw_token)
+        #    수신 주소 한도를 넘었으면 메일만 생략하고 응답은 평소와 같게 함
+        if allow_reset_delivery(user.email):
+            background_tasks.add_task(send_reset_email, user.email, raw_token)
         return {"message": f"A reset email has been sent to {_mask_email(user.email)}."}
 
     return _GENERIC_ACCEPTED

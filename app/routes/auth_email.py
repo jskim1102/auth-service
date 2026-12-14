@@ -14,6 +14,7 @@ from app.email import send_verification_email
 from app.models import EmailVerification, User
 from app.refresh import _hash, _is_retryable
 from app.routes.me import require_access_claims
+from app.security.mail_limits import limit_mail_ip, limit_mail_request
 from app.security.middleware import limiter, reset_limit
 
 # 기능별로 파일을 나누고, 파일마다 router에 모은 뒤 main.py에서 router를 include하여 app에 붙힘
@@ -102,7 +103,7 @@ async def verify_email(
 
 
 # POST /auth/email/verify/resend
-@router.post("/resend", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/resend", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(limit_mail_ip)])
 @limiter.limit(reset_limit)
 async def resend_verification(
     request: Request,
@@ -111,6 +112,7 @@ async def resend_verification(
     session: AsyncSession = Depends(get_session),
 ):
     """미인증 계정에 인증 메일을 다시 보내 달라고 요청하는 엔드포인트"""
+    limit_mail_request("resend", body.email)
 
     # 1) 미인증 사용자 조회 + row lock (FOR UPDATE)
     #    같은 user row를 바꾸는 인증 txn이 진행 중이면 그 commit까지 대기 후 조건 재확인

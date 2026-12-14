@@ -20,6 +20,7 @@ from app.oauth.providers import ProviderError, exchange_code, fetch_userinfo, ge
 from app.refresh import _is_retryable, issue_refresh
 from app.routes.auth_local import _cookie_secure, _set_refresh_cookie
 from app.security.events import log_event
+from app.security.middleware import limiter, oauth_limit, proxy_configured
 from app.security.redirects import is_allowed_redirect
 from app.tokens import issue_access
 
@@ -104,6 +105,10 @@ def _callback_uri(request: Request, provider_name: str) -> str:
 
 # GET /auth/oauth/{provider}/authorize — 1단계, 브라우저 이동으로 호출
 @router.get("/{provider}/authorize")
+# 시작할 때마다 oauth_states에 row가 쌓임 → IP별로 제한
+# - shared_limit: limit은 URL마다 따로 세므로 제공자를 바꿔 가며 네 배까지 통과함
+# - 프록시 설정이 없으면 모든 사용자가 한 IP로 보여 서로를 막게 됨 → 적용하지 않음
+@limiter.shared_limit(oauth_limit, scope="oauth-authorize", exempt_when=lambda: not proxy_configured())
 async def authorize(
     provider: str,
     request: Request,

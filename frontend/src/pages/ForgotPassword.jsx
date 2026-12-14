@@ -18,6 +18,10 @@ export default function ForgotPassword() {
       // matched (e.g. "...sent to j**********@gmail.com."), else a generic message.
       // Show the server's message directly so the hint reaches the user.
       const data = await res.json().catch(() => ({}))
+      if (res.status !== 202) {
+        setNotice({ status: 'error', text: '재설정 메일을 요청하지 못했어요. 잠시 후 다시 시도하세요.' })
+        return
+      }
       setNotice({
         status: 'ok',
         text: data.message || '재설정 링크를 보냈습니다. 메일을 확인하세요.',

@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_session
 from app.email import send_username_email
 from app.models import User
+from app.security.mail_limits import limit_mail_ip, limit_mail_request
 from app.security.middleware import limiter, reset_limit
 
 router = APIRouter(prefix="/auth/username", tags=["auth"])
@@ -23,7 +24,7 @@ class FindUsernameIn(BaseModel):
 
 
 # POST /auth/username/find
-@router.post("/find", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/find", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(limit_mail_ip)])
 @limiter.limit(reset_limit)  # 스팸·enumeration 방어 (F12), slowapi가 request 인자를 요구
 async def find_username(
     request: Request,
@@ -32,6 +33,7 @@ async def find_username(
     session: AsyncSession = Depends(get_session),
 ):
     """가입 email로 아이디(username)를 메일로 받는 엔드포인트"""
+    limit_mail_request("find", body.email)
     user = (
         await session.execute(select(User).where(User.email == body.email))
     ).scalar_one_or_none()

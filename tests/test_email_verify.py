@@ -184,8 +184,9 @@ async def test_resend(client, factory, credentials, signup_token, smtp_outbox, o
 async def test_resend_rate_limit(client):
     limiter.reset()
     try:
-        for _ in range(parse(reset_limit).amount):
-            response = await client.post(RESEND, json={"email": "missing@example.com"})
+        # 매번 다른 주소 → 수신 주소 한도가 아니라 이 라우트의 IP 한도를 확인
+        for n in range(parse(reset_limit).amount):
+            response = await client.post(RESEND, json={"email": f"missing-{n}@example.com"})
             assert response.status_code == 202
         response = await client.post(RESEND, json={"email": "missing@example.com"})
         assert response.status_code == 429

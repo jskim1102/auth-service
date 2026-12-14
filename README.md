@@ -56,6 +56,11 @@ docker compose up -d
 | `SMTP_USER` · `SMTP_PASSWORD` · `SMTP_FROM` | 직접 입력 | 메일 계정 · 앱 비밀번호 · 발신 주소 |
 | `COOKIE_SECURE` | 자동 | HTTPS 전용 쿠키 사용 |
 | `FORWARDED_ALLOW_IPS` | 선택 | 실제 접속 IP를 전달하는 프록시의 IP·대역 |
+| `RATE_LIMIT_LOGIN` | 자동 | IP별 로그인 한도 |
+| `RATE_LIMIT_RESET` | 자동 | IP별 재설정 요청·아이디 찾기·인증 메일 재발송 한도, 기능마다 따로 집계 |
+| `RATE_LIMIT_MAIL_ADDRESS` | 자동 | 같은 주소로 보내는 메일의 한도, 기능마다 따로 집계 |
+| `RATE_LIMIT_MAIL_IP` | 자동 | IP별 메일 발송 요청 한도, 가입 포함 네 기능을 합쳐 집계 |
+| `RATE_LIMIT_OAUTH` | 자동 | IP별 SNS 로그인 시작 한도 |
 | `TEST_DATABASE_URL` | 선택 | 개발 PC의 pytest 전용 DB 주소 |
 
 * 자동 = `.env.example` 값 그대로
@@ -68,6 +73,9 @@ docker compose up -d
 * 기존 `SMTP_STARTTLS`는 더 이상 쓰지 않지만 배포가 안정될 때까지 남겨 둠 — v1.3.0으로 되돌렸을 때 이 값이 없으면 메일이 암호화 없이 전송됨
 * Gmail 은 2단계 인증 뒤 만든 앱 비밀번호(16자리)를 `SMTP_PASSWORD` 에 입력
 * HTTPS에서는 `COOKIE_SECURE=true` 유지
+* 요청 한도는 `횟수/기간` 형식(예: `20/hour`)이며, 변수를 빼면 `.env.example`의 값을 쓰고 빈 값이나 잘못된 형식이면 시작 오류
+* 한도를 넘은 요청은 429로 거부 — 횟수는 auth 프로세스의 메모리에 저장되므로 재시작하면 초기화되고, worker나 인스턴스를 늘리면 따로 집계됨
+* `RATE_LIMIT_MAIL_IP`와 `RATE_LIMIT_OAUTH`는 `FORWARDED_ALLOW_IPS`를 입력했을 때만 적용 — 입력하지 않으면 모든 사용자가 IP 하나로 보여 서로의 요청을 막게 됨
 
 # 실제 접속 IP와 보안 로그
 
