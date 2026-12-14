@@ -30,6 +30,17 @@ async function get(path, token) {
 export const signup = (username, email, password) =>
   post('/auth/signup', { username, email, password })
 
+// Signup/reset 422 with {detail: {code}} = password rejected by policy.
+// Length/format errors use an array detail, so this returns undefined for them.
+const PASSWORD_REJECTIONS = {
+  password_breached: '유출된 적이 있는 비밀번호예요. 다른 비밀번호를 사용하세요.',
+  password_contains_identity: '비밀번호에 아이디나 이메일 앞부분을 넣을 수 없어요.',
+}
+export async function passwordRejection(res) {
+  const body = await res.json().catch(() => null)
+  return PASSWORD_REJECTIONS[body?.detail?.code]
+}
+
 export const refreshAccess = () => post('/auth/token/refresh', {})
 export const verifyEmail = (token, access) =>
   post('/auth/email/verify', { token }, { Authorization: `Bearer ${access}` })

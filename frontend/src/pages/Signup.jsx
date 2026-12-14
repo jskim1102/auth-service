@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { signup } from '../api.js'
+import { passwordRejection, signup } from '../api.js'
 import { Field, Notice } from '../components.jsx'
 import ResendVerification from '../ResendVerification.jsx'
 
@@ -24,7 +24,8 @@ export default function Signup() {
       } else if (res.status === 409) {
         setNotice({ status: 'error', text: '가입 실패 — 아이디/이메일이 이미 사용 중일 수 있습니다.' })
       } else if (res.status === 422) {
-        setNotice({ status: 'error', text: '아이디(3 ~ 64자, @ 없이) · 이메일 · 비밀번호(8 ~ 128자)를 확인하세요.' })
+        const text = await passwordRejection(res)
+        setNotice({ status: 'error', text: text ?? '아이디(3 ~ 64자, @ 없이) · 이메일 · 비밀번호(8 ~ 128자)를 확인하세요.' })
       } else {
         setNotice({ status: 'error', text: '가입하지 못했어요. 잠시 후 다시 시도하세요.' })
       }

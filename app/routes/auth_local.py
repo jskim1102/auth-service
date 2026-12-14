@@ -15,6 +15,7 @@ from app.routes.auth_email import issue_verification
 from app.security.events import log_event
 from app.security.hashing import hash_password_async, verify_password_async
 from app.security.middleware import limiter, login_limit
+from app.security.password_policy import check_password
 from app.tokens import issue_access
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -90,9 +91,12 @@ async def signup(
     ).scalar_one_or_none()
     if existing is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "email or username already registered")
-    await session.rollback()  # 해싱하는 동안 DB 연결을 잡지 않음
+    await session.rollback()  # 유출 조회와 해싱을 하는 동안 DB 연결을 잡지 않음
 
-    # 2) user + local identity + 인증 토큰을 한 txn으로 저장
+    # 2) 유출됐거나 아이디·이메일이 들어간 비밀번호면 422
+    await check_password(body.password, body.username, body.email)
+
+    # 3) user + local identity + 인증 토큰을 한 txn으로 저장
     user = User(
         email=body.email,
         username=body.username,
@@ -113,7 +117,7 @@ async def signup(
         await session.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "email or username already registered")
 
-    # 3) 인증 메일은 응답을 보낸 뒤 발송 (BackgroundTasks: 응답 후 실행할 작업 등록 → 메일 지연이 응답을 막지 않음)
+    # 4) 인증 메일은 응답을 보낸 뒤 발송 (BackgroundTasks: 응답 후 실행할 작업 등록 → 메일 지연이 응답을 막지 않음)
     background_tasks.add_task(send_verification_email, body.email, token)
     return {"id": user.id, "email": user.email, "username": user.username}
 

@@ -42,6 +42,17 @@ def smtp_outbox(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_breach_lookup(monkeypatch):
+    """모든 테스트에서 외부 유출 조회를 막는 fixture, 모든 비밀번호를 유출되지 않은 것으로 봄"""
+
+    async def not_breached(_password):
+        """외부로 요청하지 않는 가짜 조회 함수"""
+        return False
+
+    monkeypatch.setattr("app.security.password_policy.is_breached", not_breached)
+
+
+@pytest.fixture(autouse=True)
 def _reset_rate_limits():
     """앞 테스트의 요청 횟수가 이어져 429가 나지 않게 하는 fixture"""
     from app.security.middleware import limiter

@@ -283,6 +283,7 @@ async def test_overlapping_resets_change_only_the_token_owner(client, factory):
     for name in ("waiting", "overtaking", "later"):
         email, raw = await _make_user_with_token(factory, email=f"{name}@example.com")
         users[name] = (email, raw)
+    passwords = {name: f"BrandNew-{n}!" for n, name in enumerate(users)}
     # 토큰 row 번호가 우연히 주인의 번호와 같으면 문제가 가려짐
     async with factory() as s:
         await s.execute(text("UPDATE password_resets SET id = id + 1000000"))
@@ -290,7 +291,7 @@ async def test_overlapping_resets_change_only_the_token_owner(client, factory):
 
     def reset_password(name):
         """그 사용자의 토큰으로 재설정하는 요청을 만드는 함수"""
-        return client.post("/auth/password/reset", json={"token": users[name][1], "new_password": f"New-{name}!"})
+        return client.post("/auth/password/reset", json={"token": users[name][1], "new_password": passwords[name]})
 
     async with factory() as blocking:
         await blocking.execute(
@@ -306,7 +307,7 @@ async def test_overlapping_resets_change_only_the_token_owner(client, factory):
 
     async with factory() as s:
         hashes = dict((await s.execute(select(User.email, User.password_hash))).all())
-    changed = {name: verify_password(f"New-{name}!", hashes[email]) for name, (email, _) in users.items()}
+    changed = {name: verify_password(passwords[name], hashes[email]) for name, (email, _) in users.items()}
     assert changed == {"waiting": True, "overtaking": True, "later": True}
 
 

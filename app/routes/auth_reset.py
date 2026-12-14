@@ -18,6 +18,7 @@ from app.routes.auth_local import user_by_identifier
 from app.security.events import log_event
 from app.security.middleware import limiter, reset_limit
 from app.security.hashing import hash_password_async
+from app.security.password_policy import check_password
 
 router = APIRouter(prefix="/auth/password", tags=["auth"])
 
@@ -105,11 +106,19 @@ async def reset(request: Request, body: ResetIn, session: AsyncSession = Depends
         PasswordReset.used.is_(False),
         PasswordReset.expires_at > func.now(),
     )
-    # 쓸 수 없는 토큰이면 해싱 전에 거부, 해싱하는 동안에는 DB 연결을 잡지 않음
-    found = (await session.execute(select(PasswordReset.id).where(*usable))).first()
+    # 쓸 수 없는 토큰이면 먼저 거부, 유출 조회와 해싱을 하는 동안에는 DB 연결을 잡지 않음
+    account = (
+        await session.execute(
+            select(User.username, User.email)
+            .join(PasswordReset, PasswordReset.user_id == User.id)
+            .where(*usable)
+        )
+    ).first()
     await session.rollback()
-    if found is None:
+    if account is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired reset token")
+    # 비밀번호가 거부돼도 토큰은 소비하지 않음 → 같은 링크로 다시 시도 가능
+    await check_password(body.new_password, account.username, account.email)
     password_hash = await hash_password_async(body.new_password)
 
     # 토큰 소비 문: 조건부 UPDATE ... RETURNING → 같은 토큰으로 동시에 와도 하나만 user_id를 받음
