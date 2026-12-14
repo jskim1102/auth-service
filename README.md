@@ -54,6 +54,7 @@ docker compose up -d
 | `SMTP_HOST` · `SMTP_PORT` · `SMTP_STARTTLS` | 자동 | 메일 서버 (기본 Gmail) |
 | `SMTP_USER` · `SMTP_PASSWORD` · `SMTP_FROM` | 직접 입력 | 메일 계정 · 앱 비밀번호 · 발신 주소 |
 | `COOKIE_SECURE` | 자동 | HTTPS 전용 쿠키 사용 |
+| `FORWARDED_ALLOW_IPS` | 선택 | 실제 접속 IP를 전달하는 프록시의 IP·대역 |
 | `TEST_DATABASE_URL` | 선택 | 개발 PC의 pytest 전용 DB 주소 |
 
 * 자동 = `.env.example` 값 그대로
@@ -63,6 +64,37 @@ docker compose up -d
 * 가입 인증 · 비밀번호 재설정 · 아이디 찾기 메일은 SMTP 로 실제 메일함에 발송 — SMTP 미입력 시 메일 미발송
 * Gmail 은 2단계 인증 뒤 만든 앱 비밀번호(16자리)를 `SMTP_PASSWORD` 에 입력
 * HTTPS에서는 `COOKIE_SECURE=true` 유지
+
+# 실제 접속 IP와 보안 로그
+
+* 프록시 뒤에서는 모든 사용자가 프록시 IP 하나로 보이므로, `FORWARDED_ALLOW_IPS`에 프록시 주소를 넣어야 IP별 요청 한도와 로그가 사용자별로 구분됨
+* 값은 auth 컨테이너에 직접 접속하는 프록시의 주소 — 이 Compose의 nginx라면 아래 명령으로 나오는 네트워크 대역
+
+```bash
+docker network inspect auth-service_default --format '{{(index .IPAM.Config 0).Subnet}}'
+```
+
+* 입력한 주소에서 온 요청은 IP를 마음대로 지정할 수 있으므로, 프록시가 쓰는 주소만 입력하고 그 네트워크에 다른 서비스를 두지 않음
+* IP·CIDR 형식이 아닌 값과 `*`는 시작 오류 — `*`는 누구나 IP를 속일 수 있음
+* 앞단에 프록시가 더 있으면 각 프록시가 `X-Forwarded-For`를 이어서 전달해야 하며, 그 프록시의 주소도 함께 입력
+* 적용 후 `docker compose logs auth`에서 `login_failed`의 `ip`가 접속한 PC마다 다른지 확인
+
+보안 이벤트는 auth 컨테이너의 표준 출력에 JSON 한 줄로 기록
+
+```json
+{"event": "login_failed", "ts": "2026-12-14T05:12:33.120Z", "ip": "203.0.113.7", "user_id": 7}
+```
+
+| `event` | 의미 |
+|---|---|
+| `login_failed` | 아이디·비밀번호 로그인 실패. 없는 계정이면 `user_id`가 `null` |
+| `refresh_reuse` | 살아 있는 세션의 이미 교체된 토큰이 다시 사용됨. 탈취 의심, 해당 로그인은 종료됨 |
+| `password_reset` | 비밀번호 재설정 완료 |
+| `sns_auto_link` | 같은 이메일의 기존 계정에 SNS 로그인이 연결됨 |
+
+* 여러 탭이 같은 토큰으로 동시에 갱신해도 `refresh_reuse`로 기록될 수 있음
+* IP는 개인정보이므로 로그 보관 기간을 정해 운영
+* 컨테이너를 새로 만들면 이전 컨테이너의 로그는 삭제됨
 
 # 포트 · 방화벽
 

@@ -170,3 +170,19 @@ async def test_logout_no_cookie_no_body_still_204(client):
     # 어디에도 refresh 없음 → 그래도 204 (idempotent, enumeration 없음), 422 아님
     resp = await client.post("/auth/logout", json={})
     assert resp.status_code == 204
+
+
+async def test_logout_with_rotated_token_is_logged_as_reuse(client, factory, user, security_events):
+    async with factory() as s:
+        old = await issue_refresh(s, user.id)
+        await rotate_refresh(s, old)
+    await client.post("/auth/logout", json={"refresh_token": old})
+    assert [(e["event"], e["user_id"]) for e in security_events] == [("refresh_reuse", user.id)]
+
+
+async def test_normal_logout_is_not_logged(client, factory, user, security_events):
+    async with factory() as s:
+        raw = await issue_refresh(s, user.id)
+    for _ in range(2):  # 두 번째는 이미 끝난 세션의 토큰
+        await client.post("/auth/logout", json={"refresh_token": raw})
+    assert security_events == []

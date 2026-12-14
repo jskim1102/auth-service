@@ -578,7 +578,9 @@ async def test_callback_no_email_returning_user_reused_by_uid(client, factory, _
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["local", "kakao"])
-async def test_callback_existing_email_links_new_provider_no_500(client, factory, _mock_provider, source):
+async def test_callback_existing_email_links_new_provider_no_500(
+    client, factory, _mock_provider, security_events, source
+):
     """인증된 기존 계정(local 또는 카카오)과 같은 검증된 email의 구글 로그인 → 그 계정에 합쳐지고 500 없음"""
     verified_at = datetime.now(timezone.utc)
     async with factory() as s:
@@ -602,6 +604,10 @@ async def test_callback_existing_email_links_new_provider_no_500(client, factory
     assert users[0].email_verified_at == verified_at
     assert (issued_code.user_id, issued_code.code_hash) == (existing_id, _hash(code))
     assert ident.user_id == existing_id  # 기존 사용자에 연결
+
+    # 연결된 뒤의 로그인은 기록하지 않음 → 이벤트는 처음 연결할 때 한 번
+    assert (await _cb(client, "google", await _seed_state(factory, "google"))).status_code == 302
+    assert [(e["event"], e["user_id"]) for e in security_events] == [("sns_auto_link", existing_id)]
 
 
 @pytest.mark.asyncio

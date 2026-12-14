@@ -12,6 +12,7 @@ from app.email import send_verification_email
 from app.models import AuthIdentity, User
 from app.refresh import issue_refresh, revoke_session
 from app.routes.auth_email import issue_verification
+from app.security.events import log_event
 from app.security.hashing import hash_password, verify_password
 from app.security.middleware import limiter, login_limit
 from app.tokens import issue_access
@@ -146,6 +147,7 @@ async def login(
     #    user enumeration이란: 응답 차이로 "이 계정이 존재하는지"를 알아내는 것 (공격 대상 목록 수집에 쓰임)
     #    → 없는 사용자와 틀린 비밀번호에 같은 401을 줌
     if user is None or user.password_hash is None or not verify_password(body.password, user.password_hash):
+        log_event("login_failed", request, user.id if user else None)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
 
     # 3) 토큰 발급: access(JWT, DB 저장 없음) + refresh(새 chain, INSERT + commit → FOR SHARE lock 해제)
@@ -159,6 +161,7 @@ async def login(
 # POST /auth/logout
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
 async def logout(
+    request: Request,
     response: Response,
     body: LogoutIn = LogoutIn(),
     refresh_cookie: str | None = Cookie(default=None, alias=REFRESH_COOKIE),
@@ -171,6 +174,8 @@ async def logout(
     # access token은 revoke할 수 없음 → 만료(최대 15분)까지는 계속 유효
     presented = refresh_cookie or body.refresh_token
     if presented:
-        await revoke_session(session, presented)
+        reused_by = await revoke_session(session, presented)
+        if reused_by is not None:
+            log_event("refresh_reuse", request, reused_by)
     # Set-Cookie로 만료된 빈 쿠키를 보내 브라우저 쿠키 삭제 (설정 때와 같은 path여야 지워짐)
     response.delete_cookie(REFRESH_COOKIE, path="/")

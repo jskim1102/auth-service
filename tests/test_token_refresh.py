@@ -6,7 +6,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -261,3 +261,31 @@ async def test_reuse_stays_refresh_error_when_chain_revoke_fails(factory, user):
         await s.commit()
         with pytest.raises(RefreshError):
             await rotate_refresh(s, first)
+
+
+async def test_reuse_is_logged_once_while_session_is_alive(client, factory, user, security_events):
+    async with factory() as s:
+        raw = await issue_refresh(s, user.id)
+        await rotate_refresh(s, raw)
+    # 첫 재사용이 세션을 끊음 → 두 번째부터는 이미 끝난 세션의 토큰
+    for _ in range(2):
+        assert (await client.post("/auth/token/refresh", json={"refresh_token": raw})).status_code == 401
+    assert [(e["event"], e["user_id"]) for e in security_events] == [("refresh_reuse", user.id)]
+
+
+async def test_reuse_after_session_expired_is_not_logged(client, factory, user, security_events):
+    async with factory() as s:
+        raw = await issue_refresh(s, user.id)
+        await rotate_refresh(s, raw)
+        await s.execute(update(RefreshToken).values(expires_at=func.now()))
+        await s.commit()
+    assert (await client.post("/auth/token/refresh", json={"refresh_token": raw})).status_code == 401
+    assert security_events == []
+
+
+async def test_unknown_or_expired_token_is_not_logged_as_reuse(client, factory, user, security_events):
+    async with factory() as s:
+        expired = await issue_refresh(s, user.id, ttl_seconds=-1)
+    for raw in ("not-a-real-token", expired):
+        assert (await client.post("/auth/token/refresh", json={"refresh_token": raw})).status_code == 401
+    assert security_events == []

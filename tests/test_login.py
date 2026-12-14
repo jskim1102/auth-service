@@ -6,6 +6,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.db import get_session, make_engine
@@ -157,3 +158,24 @@ async def test_login_unknown_identifier_returns_401(client):
         json={"identifier": "nobody@nowhere.com", "password": "whatever"},
     )
     assert resp.status_code == 401
+
+
+async def test_failed_login_is_logged_without_input(client, security_events, seeded_user, factory):
+    async with factory() as s:
+        user_id = await s.scalar(select(User.id).where(User.email == seeded_user["email"]))
+
+    wrong = {"identifier": seeded_user["email"], "password": "wrong-pass-123"}
+    unknown = {"identifier": "nobody@e.com", "password": "wrong-pass-123"}
+    for body in (wrong, unknown):
+        assert (await client.post("/auth/login", json=body)).status_code == 401
+
+    assert [(e["event"], e["user_id"]) for e in security_events] == [
+        ("login_failed", user_id), ("login_failed", None),
+    ]
+    assert all(set(e) == {"event", "ts", "ip", "user_id"} for e in security_events)
+
+
+async def test_successful_login_is_not_logged(client, security_events, seeded_user):
+    body = {"identifier": seeded_user["email"], "password": seeded_user["password"]}
+    assert (await client.post("/auth/login", json=body)).status_code == 200
+    assert security_events == []

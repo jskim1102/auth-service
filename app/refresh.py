@@ -26,6 +26,14 @@ class RefreshError(Exception):
     """refresh token이 만료·미등록·재사용(이미 revoke)일 때 호출자에게 알리기 위한 예외"""
 
 
+class RefreshReuseError(RefreshError):
+    """살아 있는 세션의 이미 교체된 토큰이 다시 제시됐을 때의 예외 (탈취 의심)"""
+
+    def __init__(self, user_id: int) -> None:
+        super().__init__("refresh token reuse detected — chain revoked")
+        self.user_id = user_id
+
+
 def _hash(raw: str) -> str:
     """토큰 원문을 DB 저장·조회용 sha256 hex 문자열로 바꾸는 함수"""
 
@@ -47,19 +55,27 @@ def _is_retryable(exc: DBAPIError) -> bool:
     return getattr(getattr(exc, "orig", None), "sqlstate", None) in _RETRYABLE_SQLSTATES
 
 
-async def _revoke_chain(session: AsyncSession, chain_id) -> None:
-    """rotation family 전체를 revoke하는 함수 (reuse detection·로그아웃) — idempotent, 실패하면 DBAPIError (#10)"""
+async def _revoke_chain(session: AsyncSession, chain_id) -> bool:
+    """rotation family 전체를 revoke하고 만료 전 토큰이 있었는지 돌려주는 함수 (reuse detection·로그아웃)
+
+    idempotent, 실패하면 DBAPIError (#10)
+    """
     active = (RefreshToken.chain_id == chain_id, RefreshToken.revoked.is_(False))
     for attempt in range(2):  # 원래 시도 + 재시도 1회
         try:
+            was_alive = False
             while True:
-                await session.execute(update(RefreshToken).where(*active).values(revoked=True))
+                expiries = await session.scalars(
+                    update(RefreshToken).where(*active).values(revoked=True)
+                    .returning(RefreshToken.expires_at)
+                )
+                was_alive = any(e > _now() for e in expiries) or was_alive
                 # UPDATE가 lock을 기다리는 사이 commit된 rotation의 새 토큰은 이번 UPDATE에서 빠짐
                 # → 새 문장으로 남은 활성 토큰을 다시 확인하고, 없을 때까지 반복 (auth_reset.reset과 같은 방식)
                 if await session.scalar(select(RefreshToken.id).where(*active).limit(1)) is None:
                     break
             await session.commit()
-            return
+            return was_alive
         except DBAPIError as exc:
             await session.rollback()
             if attempt == 0 and _is_retryable(exc):
@@ -130,10 +146,11 @@ async def rotate_refresh(session: AsyncSession, raw_token: str) -> str:
         # UPDATE 문으로 보낸 트랜잭션을 종료 시킴(깔끔하게 다음 작업을 진행하기 위함)
         await session.rollback()
 
-        # chain_id 컬럼 가져오기
+        # chain_id, user_id 컬럼 가져오기
         existing = (
             await session.execute(
-                select(RefreshToken.chain_id).where(RefreshToken.token_hash == token_hash)
+                select(RefreshToken.chain_id, RefreshToken.user_id)
+                .where(RefreshToken.token_hash == token_hash)
             )
         ).first()
         
@@ -142,12 +159,15 @@ async def rotate_refresh(session: AsyncSession, raw_token: str) -> str:
         # - 같은 토큰으로 거의 동시에 온 정상 요청 둘도 여기로 와서 chain이 revoke됨
         if existing is not None:  
             try:
-                await _revoke_chain(session, existing.chain_id)                     # 체인을 revoke
+                was_alive = await _revoke_chain(session, existing.chain_id)         # 체인을 revoke
             except DBAPIError:
                 # 계속 실패: 이긴 txn이 이미 chain을 revoke했거나 곧 할 것
                 # → 예외를 삼키고 호출자가 RefreshError → 401로 처리하게 함 (500 안 됨)
-                pass
-            raise RefreshError("refresh token reuse detected — chain revoked")      # Error Raise
+                was_alive = False
+            if was_alive:
+                raise RefreshReuseError(existing.user_id)
+            # 로그아웃·재설정·만료로 이미 끝난 세션의 토큰
+            raise RefreshError("refresh token already revoked")
         raise RefreshError("unknown refresh token")
     #-----------------------------------------------------------------------------------------------------------------
 
@@ -179,14 +199,22 @@ async def rotate_refresh(session: AsyncSession, raw_token: str) -> str:
     #-----------------------------------------------------------------------------------------------------------------
 
 
-async def revoke_session(session: AsyncSession, raw_token: str) -> None:
-    """로그아웃 시 제시된 refresh token과 같은 로그인(chain)의 토큰을 모두 revoke하는 함수 (F6)"""
+async def revoke_session(session: AsyncSession, raw_token: str) -> int | None:
+    """로그아웃 시 제시된 refresh token과 같은 로그인(chain)의 토큰을 모두 revoke하는 함수 (F6)
+
+    살아 있는 세션의 이미 교체된 토큰이면(탈취 의심) 사용자 번호, 아니면 None을 돌려줌
+    """
 
     # 이미 교체된 토큰이어도 chain을 revoke → 토큰을 훔친 쪽이 먼저 갱신했어도 로그아웃으로 끊김
     # 다른 로그인은 chain이 달라 그대로
     # 두 번 로그아웃하거나 모르는 토큰이 와도 에러 없이 끝남 (idempotent)
-    chain_id = await session.scalar(
-        select(RefreshToken.chain_id).where(RefreshToken.token_hash == _hash(raw_token))
-    )
-    if chain_id is not None:
-        await _revoke_chain(session, chain_id)
+    token = (
+        await session.execute(
+            select(RefreshToken.chain_id, RefreshToken.user_id, RefreshToken.revoked)
+            .where(RefreshToken.token_hash == _hash(raw_token))
+        )
+    ).first()
+    if token is None:
+        return None
+    was_alive = await _revoke_chain(session, token.chain_id)
+    return token.user_id if token.revoked and was_alive else None

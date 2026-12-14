@@ -16,7 +16,7 @@ project_services() {
   # native uvicorn 은 docker DNS(harness-shared-postgres)를 못 푼다 → 공유 pg 게시포트로 override.
   local db_native="${DATABASE_URL/@harness-shared-postgres:5432/@localhost:5435}"
   SERVICES=(
-    "auth|.|source .venv/bin/activate && export DATABASE_URL='${db_native}' && alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${BACKEND_PORT} --reload"
+    "auth|.|source .venv/bin/activate && export DATABASE_URL='${db_native}' FORWARDED_ALLOW_IPS='${FORWARDED_ALLOW_IPS:-}' && alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${BACKEND_PORT} --reload"
     "frontend|frontend|exec npm run dev -- --host 0.0.0.0 --port ${FRONTEND_PORT}"
   )
   PORTS=("${BACKEND_PORT}" "${FRONTEND_PORT}")

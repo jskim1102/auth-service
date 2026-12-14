@@ -1,4 +1,6 @@
 """모든 테스트가 공유하는 준비 코드(.env 로딩, 메일 차단, DB 비우기), pytest가 가장 먼저 읽음"""
+import json
+import logging
 import os
 from pathlib import Path
 
@@ -37,6 +39,19 @@ def smtp_outbox(monkeypatch):
 
     monkeypatch.setattr("aiosmtplib.send", capture)
     return messages
+
+
+@pytest.fixture
+def security_events():
+    """기록된 보안 이벤트를 dict로 모으기 위한 fixture"""
+    from app.security.events import logger
+
+    events = []
+    handler = logging.Handler()
+    handler.emit = lambda record: events.append(json.loads(record.getMessage()))
+    logger.addHandler(handler)
+    yield events
+    logger.removeHandler(handler)
 
 
 @pytest_asyncio.fixture(autouse=True)

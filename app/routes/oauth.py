@@ -19,6 +19,7 @@ from app.models import AuthIdentity, OAuthCode, OAuthState, User
 from app.oauth.providers import ProviderError, exchange_code, fetch_userinfo, get_provider
 from app.refresh import _is_retryable, issue_refresh
 from app.routes.auth_local import _cookie_secure, _set_refresh_cookie
+from app.security.events import log_event
 from app.security.redirects import is_allowed_redirect
 from app.tokens import issue_access
 
@@ -341,6 +342,7 @@ async def callback(
     verified_email = raw_email if (raw_email and profile.get("email_verified")) else None
 
     # 7) 사용자 결정 — 세 갈래
+    auto_linked = False
     identity = (
         await session.execute(
             select(AuthIdentity).where(
@@ -382,6 +384,7 @@ async def callback(
                 return _callback_redirect(f"{success_url}{sep}error=account_exists_unverified")
             # 인증된 기존 계정 → 계정 합치기 (아래 8)에서 identity 추가)
             user_id = existing.id
+            auto_linked = True
     else:
         # 7-c) id-only 가입 (#26): email 없음 또는 미검증 (예: 카카오 심사 전, Apple Hide-My-Email, 네이버)
         #      email NULL인 사용자 생성, (provider, uid)로만 식별
@@ -420,6 +423,8 @@ async def callback(
     )
     # 7)~10)의 변경(사용자·identity·username·email·code)을 여기서 한 번에 commit
     await session.commit()
+    if auto_linked:
+        log_event("sns_auto_link", request, user_id)
 
     # 11) host 주소로 302 (?code=...) + nonce 쿠키 삭제
     location = f"{success_url}{sep}{urlparse.urlencode({'code': one_time})}"

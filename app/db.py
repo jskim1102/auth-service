@@ -23,7 +23,8 @@ def make_engine(database_url: str) -> AsyncEngine:
     # pool_pre_ping=True: pool에서 연결을 꺼낼 때 살아 있는지 먼저 확인
     #   → DB 재시작 등으로 끊긴 연결 때문에 요청이 실패하는 일 방지
     # isolation level 미지정 → Postgres 기본 READ COMMITTED
-    return create_async_engine(database_url, pool_pre_ping=True)
+    # hide_parameters=True: DB 에러 메시지에서 SQL 인자를 뺌 → 이메일·로그인 입력값이 로그에 남지 않음
+    return create_async_engine(database_url, pool_pre_ping=True, hide_parameters=True)
 
 
 def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

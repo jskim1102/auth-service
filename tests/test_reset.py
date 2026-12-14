@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -191,7 +191,8 @@ async def test_reset_revokes_session_issued_during_reset(client, factory, monkey
             return result
 
         monkeypatch.setattr(resetting, "scalar", issue_after_consume)
-        await reset(ResetIn(token=raw, new_password=secrets.token_urlsafe()), resetting)
+        request = Request({"type": "http", "client": ("127.0.0.1", 0)})
+        await reset(request, ResetIn(token=raw, new_password=secrets.token_urlsafe()), resetting)
 
     assert concurrent_token
     response = await client.post("/auth/token/refresh", json={"refresh_token": concurrent_token})
@@ -272,3 +273,13 @@ async def test_concurrent_reset_consumes_token_exactly_once(factory):
         row = (await s.execute(select(PasswordReset).where(PasswordReset.user_id == user.id))).scalar_one()
     assert verify_password("BrandNew1!", user.password_hash)
     assert row.used is True
+
+
+async def test_successful_reset_is_logged(client, factory, security_events):
+    email, raw = await _make_user_with_token(factory)
+    async with factory() as s:
+        user_id = await s.scalar(select(User.id).where(User.email == email))
+    body = {"token": raw, "new_password": secrets.token_urlsafe()}
+    assert (await client.post("/auth/password/reset", json=body)).status_code == 204
+    assert (await client.post("/auth/password/reset", json=body)).status_code == 400  # 이미 쓴 토큰
+    assert [(e["event"], e["user_id"]) for e in security_events] == [("password_reset", user_id)]

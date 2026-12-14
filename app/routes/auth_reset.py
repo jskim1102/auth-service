@@ -15,6 +15,7 @@ from app.email import send_reset_email
 from app.models import PasswordReset, RefreshToken, User
 from app.refresh import _is_retryable  # deadlock·serialization SQLSTATE 판정의 기준 함수 (#10)
 from app.routes.auth_local import user_by_identifier
+from app.security.events import log_event
 from app.security.middleware import limiter, reset_limit
 from app.security.hashing import hash_password
 
@@ -96,7 +97,7 @@ async def reset_request(
 
 # POST /auth/password/reset
 @router.post("/reset", status_code=status.HTTP_204_NO_CONTENT)
-async def reset(body: ResetIn, session: AsyncSession = Depends(get_session)):
+async def reset(request: Request, body: ResetIn, session: AsyncSession = Depends(get_session)):
     """메일로 받은 재설정 토큰으로 새 비밀번호를 설정하는 엔드포인트"""
 
     # 토큰 소비 문: 조건부 UPDATE ... RETURNING → 같은 토큰으로 동시에 와도 하나만 user_id를 받음
@@ -142,6 +143,7 @@ async def reset(body: ResetIn, session: AsyncSession = Depends(get_session)):
                     # - 그래서 새 문장으로 남은 활성 토큰을 다시 확인하고, 없을 때까지 반복
                     if await session.scalar(select(RefreshToken.id).where(*active).limit(1)) is None:
                         break
+            log_event("password_reset", request, user_id)
             return
         except DBAPIError as exc:
             # 두 번째 시도의 실패이거나 재시도 불가 에러면 그대로 올림 (500)

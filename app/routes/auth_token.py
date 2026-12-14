@@ -1,13 +1,14 @@
 """refresh token으로 새 access token을 받는 토큰 갱신 라우트 (F5)"""
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.models import RefreshToken, User
-from app.refresh import RefreshError, _hash, rotate_refresh
+from app.refresh import RefreshError, RefreshReuseError, _hash, rotate_refresh
 from app.routes.auth_local import REFRESH_COOKIE, _set_refresh_cookie
+from app.security.events import log_event
 from app.tokens import issue_access
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -21,6 +22,7 @@ class RefreshIn(BaseModel):
 # POST /auth/token/refresh
 @router.post("/token/refresh")
 async def token_refresh(
+    request: Request,
     response: Response,
     body: RefreshIn | None = None,
     refresh_cookie: str | None = Cookie(default=None, alias=REFRESH_COOKIE),
@@ -38,8 +40,10 @@ async def token_refresh(
     #    요청당 한 번만 호출, 사전 SELECT 없음 → 동시 rotation이 재사용 감지를 우회하지 못함 (#22)
     try:
         new_refresh = await rotate_refresh(session, presented)
-    except RefreshError:
+    except RefreshError as exc:
         # 만료·미등록·재사용 (재사용이면 chain은 rotate_refresh 안에서 이미 revoke됨)
+        if isinstance(exc, RefreshReuseError):
+            log_event("refresh_reuse", request, exc.user_id)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid refresh token")
 
     # 3) 방금 만든 row에서 주인 사용자 조회 (rotate_refresh 시그니처를 바꾸지 않으려고 이렇게 함)
