@@ -234,3 +234,18 @@ async def test_clear_legacy_naver_emails():
             }
     finally:
         await engine.dispose()
+
+
+async def test_cleanup_and_user_lookup_columns_are_indexed():
+    """만료 row 삭제와 사용자별 refresh 조회에 쓰는 컬럼에 index가 있는지 확인"""
+    def indexed(insp):
+        """(테이블, index 컬럼) 쌍을 모으는 함수"""
+        return {(t, tuple(ix["column_names"])) for t in insp.get_table_names() for ix in insp.get_indexes(t)}
+
+    expected = {(t, ("expires_at",)) for t in (
+        "refresh_tokens", "password_resets", "email_verifications", "oauth_states", "oauth_codes",
+    )} | {("refresh_tokens", ("user_id",))}
+    assert expected <= await _inspect(indexed)
+    # 모델과 DB 스키마가 같아야 함
+    check = _alembic("check")
+    assert check.returncode == 0, check.stderr

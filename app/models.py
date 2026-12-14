@@ -109,7 +109,7 @@ class RefreshToken(Base):
     token_hash: Mapped[str] = mapped_column(String, unique=True, nullable=False)
 
     # 토큰 주인 = users.id (FK), 비밀번호 재설정 때 이 값으로 그 사용자의 토큰을 전부 revoke
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True, nullable=False)
 
     # chain_id: 한 번의 로그인에서 rotation으로 이어진 토큰들을 한 family로 묶는 id (option A)
     # 로그인하면 새 uuid4, rotation이면 이전 토큰의 chain_id를 이어받음
@@ -117,7 +117,7 @@ class RefreshToken(Base):
     chain_id: Mapped[uuid.UUID] = mapped_column(index=True, nullable=False)
 
     # 만료 시각 = 발급 시각 + 14일, rotation으로 받은 새 토큰은 다시 14일 (단, 로그인 후 30일까지)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
 
     # True = 사용 끝(rotation됨) 또는 revoke(로그아웃·reuse·비밀번호 재설정)
     # default=False는 Python 쪽 기본값 (DB server_default 아님)
@@ -144,7 +144,7 @@ class PasswordReset(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
 
     # 만료 시각 = 발급 + 기본 30분 (RESET_TTL env로 조정)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
 
     # True = 이미 사용함 (1회용), reset이 조건부 UPDATE로 False → True
     # default=False는 Python 쪽 기본값 (DB server_default 아님)
@@ -166,7 +166,7 @@ class EmailVerification(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
 
     # 만료 시각 = 발급 + 24시간 (auth_email.VERIFICATION_TTL 고정값, env로 조정 불가)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
 
     # True = 이미 사용함 (1회용)
     # 다른 테이블과 달리 server_default=false → INSERT에서 used를 생략하면 DB가 false를 채움
@@ -197,7 +197,7 @@ class OAuthState(Base):
     provider: Mapped[str] = mapped_column(String, nullable=False)  # naver|kakao|google|github
 
     # 만료 시각 = 발급 + 기본 10분 (OAUTH_STATE_TTL)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
 
     # True = callback에서 이미 소비함 (1회용)
     # default=False는 Python 쪽 기본값 (DB server_default 아님)
@@ -220,7 +220,7 @@ class OAuthCode(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
 
     # 만료 시각 = 발급 + 기본 2분 (OAUTH_CODE_TTL)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
 
     # True = exchange에서 이미 소비함 (1회용)
     # default=False는 Python 쪽 기본값 (DB server_default 아님)

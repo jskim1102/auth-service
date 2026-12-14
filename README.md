@@ -136,5 +136,12 @@ sudo ufw allow 5176/tcp
 * 마지막 토큰 갱신 후 14일 또는 로그인 후 30일이 지나면 다시 로그인 필요
 * 인증 컨테이너가 시작될 때마다 DB 마이그레이션 자동 적용
 * 기존 데이터가 바뀌는 마이그레이션이 있으므로 새 버전으로 다시 빌드·실행하기 전에 DB 백업 필수
+* v1.3.0으로 되돌릴 때는 이미지를 바꾸기 전에 아래 명령 실행 — 실행하지 않으면 이전 버전이 새 마이그레이션을 찾지 못해 시작되지 않음
+
+```bash
+docker compose exec -e TEST_DATABASE_URL= auth alembic downgrade f36c8d250b17
+```
+
+* 만료된 토큰은 시작할 때와 하루에 한 번 DB에서 자동 삭제
 * `docker compose down -v` 실행 시 `postgres_data` 볼륨에 저장된 계정 DB까지 삭제
 * 재시작·업그레이드 시 기존 JWT 키를 유지하고 `.env`와 개인 키는 비공개로 보관
