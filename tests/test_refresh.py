@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import pytest_asyncio
@@ -118,6 +119,41 @@ async def test_rotate_expired_token_raises(session, user):
     raw = await issue_refresh(session, user.id, ttl_seconds=-1)  # 이미 만료
     with pytest.raises(RefreshError):
         await rotate_refresh(session, raw)
+
+
+async def _set_login_at(session, raw, days_ago):
+    """토큰이 속한 chain의 첫 로그인을 days_ago일 전으로 옮기고 그 시각을 돌려주는 함수"""
+    login_at = datetime.now(timezone.utc) - timedelta(days=days_ago)
+    row = await _row_for(session, raw)
+    row.created_at = login_at
+    await session.commit()
+    return login_at
+
+
+@pytest.mark.asyncio
+async def test_rotate_refuses_session_30_days_after_login(session, user):
+    # 토큰 자체의 만료(14일)는 남아 있어도 로그인 30일이 지나면 거부 — 변경 전에 발급된 토큰도 해당
+    first = await issue_refresh(session, user.id)
+    current = await rotate_refresh(session, first)
+    await _set_login_at(session, first, days_ago=30)
+    with pytest.raises(RefreshError):
+        await rotate_refresh(session, current)
+
+
+@pytest.mark.asyncio
+async def test_rotated_token_expires_no_later_than_30_days_after_login(session, user):
+    first = await issue_refresh(session, user.id)
+    current = await rotate_refresh(session, first)
+    login_at = await _set_login_at(session, first, days_ago=20)
+    successor = await rotate_refresh(session, current)
+    assert (await _row_for(session, successor)).expires_at == login_at + timedelta(days=30)
+
+
+@pytest.mark.asyncio
+async def test_rotated_token_keeps_14_day_expiry_within_limit(session, user):
+    raw = await rotate_refresh(session, await issue_refresh(session, user.id))
+    remaining = (await _row_for(session, raw)).expires_at - datetime.now(timezone.utc)
+    assert timedelta(days=13, hours=23) < remaining <= timedelta(days=14)
 
 
 @pytest.mark.asyncio

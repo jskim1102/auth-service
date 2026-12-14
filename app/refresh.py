@@ -4,7 +4,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +12,9 @@ from app.models import RefreshToken
 
 # refresh token은 DB에 기록되어 revoke 가능 → 수명을 길게 둠 (access token은 revoke 불가라 짧음)
 DEFAULT_REFRESH_TTL = 60 * 60 * 24 * 14  # 14일
+
+# 로그인 후 이 시간이 지나면 계속 갱신해 온 세션도 끝남 → 다시 로그인
+SESSION_MAX_AGE = timedelta(days=30)
 
 # "txn이 lock 경쟁에서 져서 abort됨, 재시도해도 안전"을 뜻하는 Postgres SQLSTATE
 # 40P01 = deadlock_detected(두 작업이 서로를 기다리며 멈춰서 DB가 한쪽을 취소)
@@ -70,16 +73,20 @@ async def issue_refresh(
     *,
     chain_id=None,
     ttl_seconds: int = DEFAULT_REFRESH_TTL,
+    not_after: datetime | None = None,
     commit: bool = True,
 ) -> str:
     """refresh token을 새로 만들어 해시를 저장하고 원문을 돌려주는 함수"""
+    expires_at = _now() + timedelta(seconds=ttl_seconds)
+    if not_after is not None:
+        expires_at = min(expires_at, not_after)
     # secrets: 암호학적으로 안전한 난수, 32바이트 → URL-safe base64 약 43자
     raw = secrets.token_urlsafe(32)
     row = RefreshToken(
         token_hash=_hash(raw),
         user_id=user_id,
         chain_id=chain_id or uuid.uuid4(),  # 새 로그인이면 None으로 들어와 새 chain 시작
-        expires_at=_now() + timedelta(seconds=ttl_seconds),
+        expires_at=expires_at,
         revoked=False,
     )
     session.add(row)
@@ -149,8 +156,14 @@ async def rotate_refresh(session: AsyncSession, raw_token: str) -> str:
     # 즉, 폐기는 안 됐지만 14일이 지난 토큰
     chain_id, user_id, expires_at = won
 
-    # 만료 시각이 도래했는지
-    if expires_at <= _now():
+    # 로그인 시각 = chain 첫 토큰의 발급 시각
+    login_at = await session.scalar(
+        select(func.min(RefreshToken.created_at)).where(RefreshToken.chain_id == chain_id)
+    )
+    session_ends_at = login_at + SESSION_MAX_AGE
+
+    # 토큰 만료 또는 로그인 30일 경과
+    if min(expires_at, session_ends_at) <= _now():
         # 소비된 토큰의 revoke를 저장한 뒤 에러 (이전 동작과 동일하게 유지)
         await session.commit()
         raise RefreshError("refresh token expired")
@@ -158,7 +171,9 @@ async def rotate_refresh(session: AsyncSession, raw_token: str) -> str:
 
 
     # 4) --------------------- 이긴 요청: 같은 chain에 새 토큰 발급 → 이전 토큰 revoke + 새 토큰 insert를 함께 commit ------------------------
-    new_raw = await issue_refresh(session, user_id, chain_id=chain_id, commit=False)
+    new_raw = await issue_refresh(
+        session, user_id, chain_id=chain_id, not_after=session_ends_at, commit=False
+    )
     await session.commit()
     return new_raw
     #-----------------------------------------------------------------------------------------------------------------

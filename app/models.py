@@ -116,7 +116,7 @@ class RefreshToken(Base):
     # index: reuse detection 때 `WHERE chain_id = ?`로 chain 전체를 revoke하므로
     chain_id: Mapped[uuid.UUID] = mapped_column(index=True, nullable=False)
 
-    # 만료 시각 = 발급 시각 + 14일, rotation으로 받은 새 토큰은 다시 14일
+    # 만료 시각 = 발급 시각 + 14일, rotation으로 받은 새 토큰은 다시 14일 (단, 로그인 후 30일까지)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     # True = 사용 끝(rotation됨) 또는 revoke(로그아웃·reuse·비밀번호 재설정)
