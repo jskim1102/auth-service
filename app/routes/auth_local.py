@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_session
 from app.email import send_verification_email
 from app.models import AuthIdentity, User
-from app.refresh import issue_refresh, revoke_refresh
+from app.refresh import issue_refresh, revoke_session
 from app.routes.auth_email import issue_verification
 from app.security.hashing import hash_password, verify_password
 from app.security.middleware import limiter, login_limit
@@ -164,13 +164,13 @@ async def logout(
     refresh_cookie: str | None = Cookie(default=None, alias=REFRESH_COOKIE),
     session: AsyncSession = Depends(get_session),
 ):
-    """현재 세션의 refresh token을 revoke하고 refresh 쿠키를 지우는 로그아웃 엔드포인트"""
+    """현재 로그인의 refresh token을 모두 revoke하고 refresh 쿠키를 지우는 로그아웃 엔드포인트"""
 
     # 우선순위: 쿠키 > body (token/refresh는 반대로 body > 쿠키)
     # 토큰이 없음·모름·이미 revoke됨이어도 항상 204 (enumeration 방지) (#28 P1)
     # access token은 revoke할 수 없음 → 만료(최대 15분)까지는 계속 유효
     presented = refresh_cookie or body.refresh_token
     if presented:
-        await revoke_refresh(session, presented)
+        await revoke_session(session, presented)
     # Set-Cookie로 만료된 빈 쿠키를 보내 브라우저 쿠키 삭제 (설정 때와 같은 path여야 지워짐)
     response.delete_cookie(REFRESH_COOKIE, path="/")

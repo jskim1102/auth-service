@@ -45,8 +45,7 @@ def _is_retryable(exc: DBAPIError) -> bool:
 
 
 async def _revoke_chain(session: AsyncSession, chain_id) -> None:
-    """reuse detection 시 rotation family 전체를 revoke하기 위한 함수 — idempotent, deadlock에 강함 (#10)
-    """
+    """rotation family 전체를 revoke하는 함수 (reuse detection·로그아웃) — idempotent, 실패하면 DBAPIError (#10)"""
     active = (RefreshToken.chain_id == chain_id, RefreshToken.revoked.is_(False))
     for attempt in range(2):  # 원래 시도 + 재시도 1회
         try:
@@ -62,9 +61,7 @@ async def _revoke_chain(session: AsyncSession, chain_id) -> None:
             await session.rollback()
             if attempt == 0 and _is_retryable(exc):
                 continue  # lock 경쟁에서 짐 — idempotent한 revoke를 한 번 더
-            # 계속 실패: 이긴 txn이 이미 chain을 revoke했거나 곧 할 것
-            # → 예외를 삼키고 호출자가 RefreshError → 401로 처리하게 함 (500 안 됨)
-            return
+            raise
 
 
 async def issue_refresh(
@@ -137,7 +134,12 @@ async def rotate_refresh(session: AsyncSession, raw_token: str) -> str:
         # - 공격자·피해자 모두 이 chain의 토큰을 잃음, 다른 로그인의 chain은 그대로 (CTO option A)
         # - 같은 토큰으로 거의 동시에 온 정상 요청 둘도 여기로 와서 chain이 revoke됨
         if existing is not None:  
-            await _revoke_chain(session, existing.chain_id)                         # 체인을 revoke
+            try:
+                await _revoke_chain(session, existing.chain_id)                     # 체인을 revoke
+            except DBAPIError:
+                # 계속 실패: 이긴 txn이 이미 chain을 revoke했거나 곧 할 것
+                # → 예외를 삼키고 호출자가 RefreshError → 401로 처리하게 함 (500 안 됨)
+                pass
             raise RefreshError("refresh token reuse detected — chain revoked")      # Error Raise
         raise RefreshError("unknown refresh token")
     #-----------------------------------------------------------------------------------------------------------------
@@ -162,15 +164,14 @@ async def rotate_refresh(session: AsyncSession, raw_token: str) -> str:
     #-----------------------------------------------------------------------------------------------------------------
 
 
-async def revoke_refresh(session: AsyncSession, raw_token: str) -> None:
-    """로그아웃 시 제시된 refresh token 하나만 revoke하기 위한 함수 (F6)"""
+async def revoke_session(session: AsyncSession, raw_token: str) -> None:
+    """로그아웃 시 제시된 refresh token과 같은 로그인(chain)의 토큰을 모두 revoke하는 함수 (F6)"""
 
-    # 일부러 revoked=false 조건도 chain revoke도 없음
-    # - 두 번 로그아웃하거나 모르는 토큰이 와도 에러 없이 끝남 (idempotent)
-    # - 평범한 로그아웃이 rotation family의 나머지를 건드리면 사용자가 다른 세션을 끊는 self-DoS
-    await session.execute(
-        update(RefreshToken)
-        .where(RefreshToken.token_hash == _hash(raw_token))
-        .values(revoked=True)
+    # 이미 교체된 토큰이어도 chain을 revoke → 토큰을 훔친 쪽이 먼저 갱신했어도 로그아웃으로 끊김
+    # 다른 로그인은 chain이 달라 그대로
+    # 두 번 로그아웃하거나 모르는 토큰이 와도 에러 없이 끝남 (idempotent)
+    chain_id = await session.scalar(
+        select(RefreshToken.chain_id).where(RefreshToken.token_hash == _hash(raw_token))
     )
-    await session.commit()
+    if chain_id is not None:
+        await _revoke_chain(session, chain_id)

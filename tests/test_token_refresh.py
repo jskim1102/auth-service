@@ -249,3 +249,15 @@ async def test_reuse_revokes_successor_committed_while_revoke_waits(factory, use
             await replay
 
     assert (await _row(factory, successor)).revoked is True
+
+
+async def test_reuse_stays_refresh_error_when_chain_revoke_fails(factory, user):
+    """재사용 감지 중 chain revoke가 DB 에러로 실패해도 RefreshError(→401)인지 확인"""
+    async with factory() as blocking, factory() as s:
+        first = await issue_refresh(blocking, user.id)
+        await rotate_refresh(blocking, first)
+        await blocking.execute(select(RefreshToken).with_for_update())
+        await s.execute(text("SET lock_timeout = '100ms'"))
+        await s.commit()
+        with pytest.raises(RefreshError):
+            await rotate_refresh(s, first)
