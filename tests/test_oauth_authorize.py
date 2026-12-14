@@ -179,7 +179,7 @@ def test_normalize_google_userinfo():
 def test_normalize_kakao_userinfo():
     from app.oauth.providers import _normalize_userinfo
 
-    raw = {"id": 12345, "kakao_account": {"email": "k@e.com", "is_email_verified": True}}
+    raw = {"id": 12345, "kakao_account": {"email": "k@e.com", "is_email_valid": True, "is_email_verified": True}}
     out = _normalize_userinfo("kakao", raw)
     assert out == {
         "provider_uid": "12345",
@@ -193,6 +193,19 @@ def test_normalize_kakao_userinfo():
         "kakao_account": {"profile": {"nickname": "길동"}},
     }
     assert _normalize_userinfo("kakao", with_nickname)["nickname"] == "길동"
+
+
+@pytest.mark.parametrize("flags", [
+    {"is_email_valid": False, "is_email_verified": True},
+    {"is_email_valid": True, "is_email_verified": False},
+    {"is_email_verified": True},
+    {"is_email_valid": True},
+])
+def test_normalize_kakao_email_needs_both_valid_and_verified(flags):
+    from app.oauth.providers import _normalize_userinfo
+
+    out = _normalize_userinfo("kakao", {"id": 12345, "kakao_account": {"email": "k@e.com", **flags}})
+    assert out["email_verified"] is False
 
 
 def test_normalize_naver_userinfo():

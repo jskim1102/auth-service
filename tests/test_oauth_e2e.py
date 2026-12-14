@@ -22,7 +22,8 @@ EMAIL = "person@example.com"
 # 전송 mock이 이것을 돌려줌 → 실제 정규화 코드가 실행됨
 REAL_USERINFO = {
     "google": {"sub": "g-sub-1", "email": EMAIL, "email_verified": True},
-    "kakao": {"id": 778899, "kakao_account": {"email": EMAIL, "is_email_verified": True}},
+    "kakao": {"id": 778899, "kakao_account": {
+        "email": EMAIL, "is_email_valid": True, "is_email_verified": True}},
     "naver": {"resultcode": "00", "message": "success",
               "response": {"id": "n-id-1", "email": EMAIL}},
 }
@@ -196,6 +197,23 @@ async def test_legacy_naver_contact_cannot_link(client, factory, monkeypatch, pr
         identity = (await s.scalars(select(AuthIdentity))).one()
         assert (identity.user_id, identity.provider, identity.email) == (legacy.id, "naver", EMAIL)
         assert (await s.scalars(select(OAuthCode))).all() == []
+
+
+async def test_invalid_kakao_email_does_not_link(client, factory, monkeypatch):
+    """다른 카카오 계정으로 넘어가 무효가 된 email로는 같은 email의 기존 계정에 합치지 않는지 확인"""
+    await _provider_callback(client, "google", monkeypatch)
+    async with factory() as s:
+        owner_id = (await s.scalars(select(User.id))).one()
+
+    monkeypatch.setitem(REAL_USERINFO, "kakao", {"id": 778899, "kakao_account": {
+        "email": EMAIL, "is_email_valid": False, "is_email_verified": True}})
+    for _ in range(2):  # 처음 로그인과 돌아온 로그인 모두 같은 별도 계정
+        await _provider_callback(client, "kakao", monkeypatch)
+    async with factory() as s:
+        identity = (await s.scalars(select(AuthIdentity).where(AuthIdentity.provider == "kakao"))).one()
+        user = await s.get(User, identity.user_id)
+        assert user.id != owner_id
+        assert (user.email, user.email_verified_at) == (None, None)
 
 
 @pytest.mark.parametrize(("first", "second"), [("google", "kakao"), ("kakao", "google")])
