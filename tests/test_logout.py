@@ -166,6 +166,17 @@ async def test_logout_from_cookie_revokes_with_empty_body(client, factory, user)
     assert row.revoked is True
 
 
+@pytest.mark.parametrize("path", ["/auth", "/"])  # '/'는 이전 버전이 발급한 쿠키
+async def test_logout_removes_the_browser_cookie(client, factory, user, path):
+    async with factory() as s:
+        raw = await issue_refresh(s, user.id)
+    client.base_url = "https://auth.example"
+    client.cookies.set("refresh_token", raw, domain="auth.example", path=path)
+    assert (await client.post("/auth/logout")).status_code == 204
+    assert not list(client.cookies.jar)
+    assert (await _row(factory, raw)).revoked is True
+
+
 @pytest.mark.asyncio
 async def test_logout_no_cookie_no_body_still_204(client):
     # 어디에도 refresh 없음 → 그래도 204 (idempotent, enumeration 없음), 422 아님

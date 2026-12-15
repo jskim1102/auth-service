@@ -72,21 +72,23 @@ async def test_refresh_from_body_returns_new_tokens(client, factory, user):
         raw = await issue_refresh(s, user.id)
     resp = await client.post("/auth/token/refresh", json={"refresh_token": raw})
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["access_token"]
-    assert body["refresh_token"]
-    assert body["refresh_token"] != raw  # 새 토큰으로 rotation됨
+    assert list(resp.json()) == ["access_token"]
+    assert resp.cookies.get("refresh_token") not in (None, raw)  # 새 토큰으로 rotation됨
 
 
 @pytest.mark.asyncio
-async def test_refresh_rotated_cookie_equals_body_and_httponly(client, factory, user):
+async def test_refresh_replaces_the_old_root_path_cookie(client, factory, user):
+    """이전 버전이 '/' 경로로 준 쿠키가 남아 있어도 세션이 이어지고, 쿠키가 둘로 늘지 않는지 확인"""
     async with factory() as s:
         raw = await issue_refresh(s, user.id)
-    resp = await client.post("/auth/token/refresh", json={"refresh_token": raw})
-    body_refresh = resp.json()["refresh_token"]
-    set_cookie = resp.headers.get("set-cookie", "")
-    assert "httponly" in set_cookie.lower()
-    assert resp.cookies.get("refresh_token") == body_refresh
+    client.base_url = "https://auth.example"  # Secure 쿠키를 되돌려 보내기 위함
+    client.cookies.set("refresh_token", raw, domain="auth.example", path="/")
+
+    for _ in range(2):  # 옛 쿠키로 한 번, 새 쿠키로 한 번
+        assert (await client.post("/auth/token/refresh")).status_code == 200
+        cookie, = client.cookies.jar
+        assert (cookie.path, cookie.secure, cookie.has_nonstandard_attr("HttpOnly")) == ("/auth", True, True)
+        assert cookie.value != raw
 
 
 @pytest.mark.asyncio
@@ -106,7 +108,7 @@ async def test_refresh_from_cookie_no_body_at_all(client, factory, user):
     client.cookies.set("refresh_token", raw)  # 클라이언트에 설정 (요청별 cookies= 인자는 deprecated)
     resp = await client.post("/auth/token/refresh")  # body 자체가 없음 (json= 없음)
     assert resp.status_code == 200
-    assert resp.json()["refresh_token"] != raw  # 새 토큰으로 rotation됨
+    assert resp.cookies.get("refresh_token") not in (None, raw)  # 새 토큰으로 rotation됨
 
 
 @pytest.mark.asyncio

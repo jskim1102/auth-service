@@ -158,6 +158,7 @@ sudo ufw allow 5176/tcp
 * 이메일 인증은 가입한 본인의 Bearer 토큰을 함께 보내는 `POST /auth/email/verify` 또는 비밀번호 재설정 성공으로 완료
 * 가입·재설정 때 유출된 적이 있거나 아이디·이메일 앞부분이 들어간 비밀번호는 422로 거부 — 기존 비밀번호로 로그인하는 데에는 영향 없음
 * 유출 여부는 `api.pwnedpasswords.com`에 비밀번호 해시의 앞 5자리만 보내 조회하며, 2초 안에 조회하지 못하면 통과시키고 `Breached password lookup failed`를 기록 — 외부 접속이 막힌 서버에서는 검사되지 않음
+* refresh token은 `/auth` 경로의 httpOnly 쿠키로만 전달 — 로그인·토큰 갱신·SNS 로그인의 응답 본문에는 `access_token`만 있음. 본문에서 `refresh_token`을 읽는 호스트 화면은 이 버전보다 먼저 고쳐 배포해야 함
 * access token의 `email_verified`는 발급 시점의 이메일 인증 여부 — 이메일이 없으면 `false`이고, 인증을 마친 뒤에는 토큰을 갱신하거나 다시 로그인해야 `true`로 바뀜
 * 로그인 상태가 풀렸으면 해당 계정으로 로그인한 뒤 메일의 인증 링크를 다시 열어 확인
 * 외부 구글 로그인은 도메인의 HTTPS 콜백 주소가 필수이며 IP 주소·HTTP 콜백은 등록 불가

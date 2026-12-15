@@ -28,7 +28,7 @@ async def token_refresh(
     refresh_cookie: str | None = Cookie(default=None, alias=REFRESH_COOKIE),
     session: AsyncSession = Depends(get_session),
 ):
-    """refresh token을 교체(rotation)하고 새 access token과 새 refresh token을 받는 엔드포인트"""
+    """refresh token을 교체(rotation)해 쿠키로 주고 새 access token을 돌려주는 엔드포인트"""
 
     # 1) 제시된 refresh 고르기 — body가 쿠키보다 우선 (사용자 확정), 한 경로만 씀, 둘 다 시도하지 않음
     #    Cookie(alias=...): 이름이 refresh_token인 쿠키 값을 주입
@@ -56,7 +56,7 @@ async def token_refresh(
         )
     ).scalar_one()
 
-    # 4) 새 access token + 쿠키 갱신, refresh는 body와 쿠키에 같은 값
+    # 4) 새 access token + 쿠키 갱신, refresh는 쿠키로만 전달
     access = issue_access(user)
     _set_refresh_cookie(response, new_refresh)
-    return {"access_token": access, "refresh_token": new_refresh}
+    return {"access_token": access}

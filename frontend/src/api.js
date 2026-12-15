@@ -46,7 +46,7 @@ export const verifyEmail = (token, access) =>
   post('/auth/email/verify', { token }, { Authorization: `Bearer ${access}` })
 export const resendVerification = (email) => post('/auth/email/verify/resend', { email })
 
-// POST /auth/login {identifier,password} -> {access_token} (+ refresh httpOnly cookie & body)
+// POST /auth/login {identifier,password} -> {access_token} (+ refresh httpOnly cookie)
 export const login = (identifier, password) =>
   post('/auth/login', { identifier, password })
 
@@ -75,5 +75,5 @@ export const oauthAuthorizeUrl = (provider) => `${BASE}/auth/oauth/${provider}/a
 
 // After the callback redirects back to /auth/callback?code=..., exchange the
 // short-lived single-use code for tokens. POST /auth/oauth/exchange {code} ->
-// {access_token, refresh_token} (spec F8, dev tasks #68/#69).
+// {access_token} (+ refresh httpOnly cookie) (spec F8, dev tasks #68/#69).
 export const exchangeOAuthCode = (code) => post('/auth/oauth/exchange', { code })

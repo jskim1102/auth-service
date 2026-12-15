@@ -21,8 +21,10 @@ from app.tokens import issue_access
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
-# refresh token 쿠키 이름
+# refresh token 쿠키 이름과 경로
+# path=/auth: 같은 주소의 다른 API(/api 등)에는 보내지 않음
 REFRESH_COOKIE = "refresh_token"
+REFRESH_COOKIE_PATH = "/auth"
 
 
 def _cookie_secure() -> bool:
@@ -32,11 +34,19 @@ def _cookie_secure() -> bool:
     return os.environ.get("COOKIE_SECURE", "true").lower() != "false"
 
 
+def _delete_refresh_cookie(response: Response, path: str) -> None:
+    """지정한 경로의 refresh 쿠키를 지우기 위한 함수 (설정 때와 같은 path여야 지워짐)"""
+    response.delete_cookie(REFRESH_COOKIE, path=path)
+
+
 def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
     """refresh token을 httpOnly 쿠키로 응답에 싣기 위한 함수"""
 
-    # httponly: JS로 읽을 수 없음 → XSS로 심어진 스크립트가 쿠키를 훔치지 못함
-    #   다만 같은 값이 응답 body에도 실리므로 body를 받은 JS는 토큰을 볼 수 있음 (사용자 확정 설계)
+    # v1.3.0까지 path=/로 발급한 쿠키 삭제
+    # 남겨 두면 두 쿠키가 함께 오고 서버는 뒤에 온 옛 토큰을 읽음 → 재사용으로 판단해 세션이 끊김
+    _delete_refresh_cookie(response, "/")
+
+    # httponly: JS로 읽을 수 없음 → XSS로 심어진 스크립트가 refresh를 훔치지 못함 (body에도 싣지 않음)
     # secure: HTTPS 연결에서만 전송 → 네트워크 도청 방지
     # samesite="lax": 다른 사이트에서 시작된 POST에는 쿠키를 안 보냄 → CSRF 방지
     #   CSRF: 로그인된 사용자의 브라우저가 공격자 사이트 때문에 이 서비스로 요청을 보내게 하는 공격
@@ -47,7 +57,7 @@ def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
         httponly=True,
         secure=_cookie_secure(),
         samesite="lax",
-        path="/",
+        path=REFRESH_COOKIE_PATH,
     )
 
 
@@ -170,11 +180,11 @@ async def login(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
 
     # 3) 토큰 발급: access(JWT, DB 저장 없음) + refresh(새 chain, INSERT + commit → FOR SHARE lock 해제)
-    #    refresh는 body와 httpOnly 쿠키에 같은 값 (사용자 확정)
+    #    refresh는 httpOnly 쿠키로만 전달
     access = issue_access(user)
     refresh = await issue_refresh(session, user.id)
     _set_refresh_cookie(response, refresh)
-    return {"access_token": access, "refresh_token": refresh}
+    return {"access_token": access}
 
 
 # POST /auth/logout
@@ -196,5 +206,6 @@ async def logout(
         reused_by = await revoke_session(session, presented)
         if reused_by is not None:
             log_event("refresh_reuse", request, reused_by)
-    # Set-Cookie로 만료된 빈 쿠키를 보내 브라우저 쿠키 삭제 (설정 때와 같은 path여야 지워짐)
-    response.delete_cookie(REFRESH_COOKIE, path="/")
+    # Set-Cookie로 만료된 빈 쿠키를 보내 브라우저 쿠키 삭제 ('/'는 v1.3.0까지의 쿠키)
+    for path in (REFRESH_COOKIE_PATH, "/"):
+        _delete_refresh_cookie(response, path)

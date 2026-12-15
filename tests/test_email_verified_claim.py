@@ -52,7 +52,7 @@ async def _login(client, _factory, _user_id):
 
 async def _refresh(client, factory, user_id):
     """로그인한 뒤 토큰을 갱신한 응답을 받는 함수"""
-    raw = (await _login(client, factory, user_id)).json()["refresh_token"]
+    raw = (await _login(client, factory, user_id)).cookies["refresh_token"]
     return await client.post("/auth/token/refresh", json={"refresh_token": raw})
 
 

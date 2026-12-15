@@ -664,7 +664,7 @@ async def test_password_recovery_allows_google_linking(client, factory, _mock_pr
     user_id = signup.json()["id"]
     previous_login = await client.post("/auth/login", json=credentials)
     assert previous_login.status_code == 200
-    previous_refresh = previous_login.json()["refresh_token"]
+    previous_refresh = previous_login.cookies["refresh_token"]
     client.cookies.clear()
 
     verify = await client.post("/auth/email/verify", json={"token": mail_token("verify-email")})

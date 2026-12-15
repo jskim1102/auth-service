@@ -154,7 +154,7 @@ async def test_oauth_full_round_trip_real_provider_shape(client, factory, provid
     assert ex.status_code == 200
     assert "httponly" in ex.headers.get("set-cookie", "").lower()  # 쿠키는 여기서 발급
     body = ex.json()
-    assert body["access_token"] and body["refresh_token"]
+    assert list(body) == ["access_token"] and ex.cookies.get("refresh_token")
     claims = verify_access(body["access_token"])
     async with factory() as s:
         user = (await s.scalars(select(User))).one()

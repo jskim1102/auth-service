@@ -417,7 +417,7 @@ async def callback(
         await _backfill_username(session, user_id, username_hint, provider_uid)
 
     # 10) 짧은 수명의 one-time code만 발급 (여기서는 토큰도 쿠키도 없음) + commit
-    #     host는 이 code를 들고 /auth/oauth/exchange를 호출 → exchange가 access+refresh와 refresh 쿠키의
+    #     host는 이 code를 들고 /auth/oauth/exchange를 호출 → exchange가 access token과 refresh 쿠키의
     #     유일한 발급처 → callback에서 refresh를 발급했다가 exchange가 대체해 버려지는 고아 refresh가 없음 (#28 P1)
     one_time = secrets.token_urlsafe(32)
     session.add(
@@ -486,7 +486,7 @@ async def exchange(
     response: Response,
     session: AsyncSession = Depends(get_session),
 ):
-    """callback이 준 one-time code를 access token + refresh token으로 바꾸는 엔드포인트"""
+    """callback이 준 one-time code를 access token과 refresh 쿠키로 바꾸는 엔드포인트"""
     row = await _consume_code_and_user(session, _hash(body.code))
     if row is None:
         # 정말로 무효·만료·사용됨 (또는 사용자 없는 code — 실제론 불가능) → 400
@@ -498,4 +498,4 @@ async def exchange(
     # 새 chain으로 refresh 발급 (INSERT + commit)
     refresh = await issue_refresh(session, user_id)
     _set_refresh_cookie(response, refresh)
-    return {"access_token": access, "refresh_token": refresh}
+    return {"access_token": access}

@@ -65,9 +65,7 @@ async def test_login_by_username_returns_tokens(client, seeded_user):
         json={"identifier": seeded_user["username"], "password": seeded_user["password"]},
     )
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["access_token"]
-    assert body["refresh_token"]
+    assert list(resp.json()) == ["access_token"]
 
 
 @pytest.mark.asyncio
@@ -97,17 +95,17 @@ async def test_email_login_uses_only_email_owner(client, factory, seeded_user):
 
 
 @pytest.mark.asyncio
-async def test_login_sets_httponly_refresh_cookie_equal_to_body(client, seeded_user):
+async def test_login_returns_refresh_only_in_httponly_auth_cookie(client, seeded_user):
     resp = await client.post(
         "/auth/login",
         json={"identifier": seeded_user["email"], "password": seeded_user["password"]},
     )
     assert resp.status_code == 200
-    body_refresh = resp.json()["refresh_token"]
-    # 쿠키가 설정되고, httpOnly이고, body의 refresh와 같은 값이어야 함
-    set_cookie = resp.headers.get("set-cookie", "")
-    assert "httponly" in set_cookie.lower()
-    assert resp.cookies.get("refresh_token") == body_refresh
+    assert resp.cookies.get("refresh_token") not in (None, *resp.json().values())
+    # 옛 '/' 경로 쿠키는 삭제하고 '/auth'에만 새로 설정
+    deleted, created = [h.lower() for h in resp.headers.get_list("set-cookie")]
+    assert "max-age=0" in deleted and "path=/;" in deleted
+    assert "httponly" in created and "path=/auth;" in created
 
 
 @pytest.mark.asyncio

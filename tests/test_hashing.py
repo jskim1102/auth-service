@@ -190,7 +190,7 @@ async def test_reset_waits_for_login_and_revokes_its_session(client, factory, ac
     finally:
         proceed.set()
     assert (await reset).status_code == 204
-    refresh = (await login).json()["refresh_token"]
+    refresh = (await login).cookies["refresh_token"]
     assert (await client.post("/auth/token/refresh", json={"refresh_token": refresh})).status_code == 401
 
 
