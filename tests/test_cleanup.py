@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import app.cleanup as cleanup
 import app.main as main
 from app.db import make_engine
-from app.models import EmailVerification, OAuthCode, OAuthState, PasswordReset, RefreshToken, User
+from app.models import AuthIdentity, EmailVerification, OAuthCode, OAuthState, PasswordReset, RefreshToken, User
 from tests.test_migration import _async_test_url
 
 ONE_TIME_MODELS = [PasswordReset, EmailVerification, OAuthState, OAuthCode]
@@ -106,24 +106,117 @@ async def test_failure_in_one_table_does_not_stop_others(factory, user_id, caplo
     assert remaining == {PasswordReset: 1, EmailVerification: 0, OAuthState: 0, OAuthCode: 0}
 
 
-async def test_loop_runs_at_start_then_daily_and_retries_failure_sooner(monkeypatch):
-    results, delays = iter([True, False, True]), []
+async def _signup(factory, name, age=timedelta(days=7, minutes=1), **extra):
+    """age 전에 가입한 인증 필요 계정을 로그인 수단·메일 토큰과 함께 저장하고 번호를 돌려주는 함수"""
+    values = {"email_verification_required": True, "password_hash": "test-hash", **extra}
+    async with factory.begin() as s:
+        user = User(username=name, email=f"{name}@e.com", created_at=datetime.now(timezone.utc) - age, **values)
+        s.add(user)
+        await s.flush()
+        s.add_all([
+            AuthIdentity(user_id=user.id, provider="local", provider_uid=user.email),
+            _token(EmailVerification, user.id, timedelta(days=6)),
+            _token(EmailVerification, user.id, timedelta(hours=-1)),  # 다시 받은 메일의 유효한 토큰
+            _token(PasswordReset, user.id, timedelta(hours=-1)),
+        ])
+        return user.id
 
-    async def fake_delete(_factory):
-        """정해 둔 성공 여부를 차례로 돌려주는 가짜 함수"""
-        return next(results)
+
+async def test_deletes_accounts_unverified_for_seven_days(factory):
+    await _signup(factory, "abandoned")
+    kept = {
+        await _signup(factory, "recent", age=timedelta(days=6, hours=23)),
+        await _signup(factory, "verified", email_verified_at=datetime.now(timezone.utc)),
+        # 로그인 차단 도입 전에 가입한 계정과 SNS 계정
+        await _signup(factory, "existing", age=timedelta(days=400), email_verification_required=False),
+    }
+    assert await cleanup.delete_unverified_accounts(factory) is True
+    assert await _remaining(factory, User) == kept
+    async with factory() as s:
+        for model in (AuthIdentity, EmailVerification, PasswordReset):
+            assert set(await s.scalars(select(model.user_id))) == kept
+    await _signup(factory, "abandoned")  # 같은 이메일과 아이디로 다시 가입 가능
+
+
+async def test_undeletable_account_does_not_stop_others(factory, caplog):
+    # 미인증 계정에는 세션이 없어야 함 → 있으면 예상하지 못한 상태이므로 지우지 않고 남김
+    unexpected = await _signup(factory, "unexpected")
+    await _save(factory, _token(RefreshToken, unexpected, timedelta(days=-1), chain_id=uuid.uuid4()))
+    await _signup(factory, "abandoned")
+    assert await cleanup.delete_unverified_accounts(factory) is False
+    assert await _remaining(factory, User) == {unexpected}
+    async with factory() as s:  # 일부만 지워지지 않음
+        assert len((await s.scalars(select(EmailVerification.user_id))).all()) == 2
+        assert (await s.scalars(select(AuthIdentity.user_id))).all() == [unexpected]
+    assert "IntegrityError" in caplog.text and "@e.com" not in caplog.text
+
+
+async def test_lookup_failure_is_reported_without_stopping_the_loop(factory, caplog):
+    await _signup(factory, "abandoned")
+    impatient = create_async_engine(_async_test_url(), connect_args={"server_settings": {"lock_timeout": "100"}})
+    async with factory() as blocking:
+        await blocking.execute(text("LOCK TABLE users"))
+        assert await cleanup.delete_unverified_accounts(async_sessionmaker(impatient)) is False
+    await impatient.dispose()
+    assert "Unverified account cleanup failed" in caplog.text
+
+
+async def test_account_verified_during_cleanup_is_kept(factory):
+    user_id = await _signup(factory, "late")
+    async with factory() as verifying:
+        user = await verifying.get(User, user_id)
+        user.email_verified_at = datetime.now(timezone.utc)
+        await verifying.flush()  # 인증 처리 중, 아직 commit 전
+        async with asyncio.timeout(5):
+            assert await cleanup.delete_unverified_accounts(factory) is True
+        await verifying.commit()
+    assert await cleanup.delete_unverified_accounts(factory) is True
+    assert await _remaining(factory, User) == {user_id}
+
+
+async def test_account_verified_after_lookup_is_kept(factory, monkeypatch):
+    user_id = await _signup(factory, "late")
+    begin = factory.begin
+
+    @contextlib.asynccontextmanager
+    async def verify_then_begin():
+        """삭제할 계정을 조회한 뒤 삭제 트랜잭션을 열기 직전에 인증을 끝내는 함수"""
+        async with begin() as s:
+            (await s.get(User, user_id)).email_verified_at = datetime.now(timezone.utc)
+        async with begin() as s:
+            yield s
+
+    monkeypatch.setattr(factory, "begin", verify_then_begin)
+    assert await cleanup.delete_unverified_accounts(factory) is True
+    assert await _remaining(factory, User) == {user_id}
+
+
+@pytest.mark.parametrize(("expired", "unverified", "delay"), [
+    (True, True, 24 * 60 * 60), (False, True, 60 * 60), (True, False, 60 * 60),
+])
+async def test_loop_runs_both_jobs_and_retries_failure_sooner(monkeypatch, expired, unverified, delay):
+    calls, delays = [], []
+
+    def fake_job(name, succeeded):
+        """실행된 작업 이름을 남기고 정해 둔 성공 여부를 돌려주는 가짜 작업을 만드는 함수"""
+        async def job(_factory):
+            calls.append(name)
+            return succeeded
+        return job
 
     async def fake_sleep(seconds):
-        """기다리지 않고 시간만 기록하는 가짜 함수, 세 번째에 멈춤"""
+        """기다리지 않고 시간만 기록하는 가짜 함수, 두 번째에 멈춤"""
         delays.append(seconds)
-        if len(delays) == 3:
+        if len(delays) == 2:
             raise asyncio.CancelledError
 
-    monkeypatch.setattr(cleanup, "delete_expired", fake_delete)
+    monkeypatch.setattr(cleanup, "delete_expired", fake_job("expired", expired))
+    monkeypatch.setattr(cleanup, "delete_unverified_accounts", fake_job("unverified", unverified))
     monkeypatch.setattr(cleanup, "asyncio", SimpleNamespace(sleep=fake_sleep))
     with contextlib.suppress(asyncio.CancelledError):
         await cleanup.cleanup_loop()
-    assert delays == [24 * 60 * 60, 60 * 60, 24 * 60 * 60]
+    assert calls == ["expired", "unverified"] * 2
+    assert delays == [delay] * 2
 
 
 async def test_app_runs_cleanup_until_shutdown(monkeypatch):

@@ -178,6 +178,6 @@ docker compose stop auth
 docker compose run --rm -e TEST_DATABASE_URL= auth alembic downgrade f36c8d250b17
 ```
 
-* 만료된 토큰은 시작할 때와 하루에 한 번 DB에서 자동 삭제
+* 만료된 토큰과 가입 후 7일 동안 인증하지 않은 계정은 시작할 때와 하루에 한 번 DB에서 자동 삭제 — 계정 삭제는 인증해야 로그인할 수 있는 새 계정만 대상이며, 지워진 이메일과 아이디로 다시 가입 가능
 * `docker compose down -v` 실행 시 `postgres_data` 볼륨에 저장된 계정 DB까지 삭제
 * 재시작·업그레이드 시 기존 JWT 키를 유지하고 `.env`와 개인 키는 비공개로 보관
