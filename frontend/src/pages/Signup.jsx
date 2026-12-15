@@ -41,7 +41,7 @@ export default function Signup() {
       <section className="card">
         <h1>가입 완료</h1>
         <p className="card-help">
-          {registeredEmail}로 보낸 메일의 링크로 인증하세요. 인증 전에도 아이디 · 비밀번호 로그인은 됩니다.
+          {registeredEmail}로 보낸 메일의 링크로 인증하세요. 인증을 마치면 로그인할 수 있어요.
         </p>
         <ResendVerification registeredEmail={registeredEmail} />
         <p className="card-links"><Link to="/">로그인하기</Link></p>

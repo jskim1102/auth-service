@@ -48,12 +48,19 @@ function VerifyToken({ token }) {
   }
 
   // 로그인이 안 돼 있으면 이 화면에서 바로 로그인하고, 이어서 인증까지 끝낸다 (본인 확인 = 비밀번호).
+  // 토큰은 403일 때만 보낸다: 이미 인증된 다른 계정은 토큰이 무효여도 로그인돼 인증된 것으로 잘못 보인다.
   async function onLogin(e) {
     e.preventDefault()
     setLoginError(null)
     setState('logging-in')
     try {
-      const res = await login(identifier, password)
+      let res = await login(identifier, password)
+      const verifying = res.status === 403
+      if (verifying) res = await login(identifier, password, token)
+      if (verifying && res.status === 400) {
+        setState('invalid')
+        return
+      }
       if (!res.ok) {
         setLoginError('로그인 실패 — 아이디 또는 비밀번호를 확인하세요.')
         setState('login')
@@ -61,7 +68,8 @@ function VerifyToken({ token }) {
       }
       const data = await res.json()
       if (data.access_token) setToken(data.access_token)
-      await verifyWith(data.access_token)
+      if (verifying) setState('verified')
+      else await verifyWith(data.access_token)
     } catch {
       setLoginError('서버에 연결할 수 없습니다.')
       setState('login')
@@ -89,6 +97,7 @@ function VerifyToken({ token }) {
       <>
         <Notice status="error">링크가 만료됐거나 이미 사용됐거나 다른 계정으로 로그인했어요.</Notice>
         <ResendVerification />
+        <button className="btn-primary" type="button" onClick={() => setState('login')}>가입한 계정으로 로그인하기</button>
       </>
     )
   }

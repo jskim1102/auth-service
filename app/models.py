@@ -39,8 +39,12 @@ class User(Base):
     #   + id-only 사용자가 검증된 이메일로 다시 SNS 로그인(oauth _backfill_verified_email)
     #   + migration 56cb8b7f20a4의 기존 구글·카카오 계정 일괄 backfill
     # SNS 계정 합치기 조건에 쓰임: 기존 계정이 인증돼 있어야 같은 이메일의 SNS 로그인을 합침
-    # 가입·로그인 조건은 아님 → 미인증 계정도 로그인 가능
+    # 로그인 조건인지는 email_verification_required가 정함
     email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # 이메일을 인증해야 로그인할 수 있는 계정인지, /auth/signup만 True로 저장
+    # False: 이 컬럼이 생기기 전에 가입한 계정(미인증이어도 계속 로그인), SNS로 가입한 계정
+    email_verification_required: Mapped[bool] = mapped_column(Boolean, server_default=false(), nullable=False)
 
     # 로그인 아이디, local 가입은 필수(3~64자), SNS는 provider 닉네임 힌트가 있으면 채움
     # SNS 전용 사용자는 password가 없고 username도 없을 수 있음 — 마찰 없는 가입을 위해 둘 다 nullable
@@ -162,7 +166,7 @@ class EmailVerification(Base):
     # sha256(토큰 원문) hex, UNIQUE, 원문은 인증 메일 링크로만 나감
     token_hash: Mapped[str] = mapped_column(String, unique=True, nullable=False)
 
-    # 인증할 사용자 = users.id (FK), verify 때 로그인한 사용자(access token의 sub)와 같아야 소비됨
+    # 인증할 사용자 = users.id (FK), 비밀번호나 access token으로 확인된 본인과 같아야 소비됨
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
 
     # 만료 시각 = 발급 + 24시간 (auth_email.VERIFICATION_TTL 고정값, env로 조정 불가)

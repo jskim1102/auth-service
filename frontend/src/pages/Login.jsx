@@ -3,12 +3,14 @@ import { Link, useNavigate } from 'react-router-dom'
 import { login } from '../api.js'
 import { setToken } from '../auth-store.js'
 import { Field, Notice } from '../components.jsx'
+import ResendVerification from '../ResendVerification.jsx'
 import SnsButtons from '../SnsButtons.jsx'
 
 export default function Login() {
   const [identifier, setIdentifier] = useState('')
   const [password, setPassword] = useState('')
   const [notice, setNotice] = useState(null)
+  const [unverified, setUnverified] = useState(false)
   const [busy, setBusy] = useState(false)
   const navigate = useNavigate()
 
@@ -16,12 +18,16 @@ export default function Login() {
     e.preventDefault()
     setBusy(true)
     setNotice(null)
+    setUnverified(false)
     try {
       const res = await login(identifier, password)
       if (res.ok) {
         const data = await res.json()
         if (data.access_token) setToken(data.access_token)
         navigate('/me')
+      } else if (res.status === 403) {
+        setNotice({ status: 'info', text: '이메일 인증이 필요해요. 가입할 때 받은 메일의 링크로 인증하세요.' })
+        setUnverified(true)
       } else {
         setNotice({ status: 'error', text: '로그인 실패 — 아이디/이메일 또는 비밀번호를 확인하세요.' })
       }
@@ -54,6 +60,7 @@ export default function Login() {
         </button>
       </form>
       <Notice status={notice?.status}>{notice?.text}</Notice>
+      {unverified && <ResendVerification />}
 
       <SnsButtons />
 

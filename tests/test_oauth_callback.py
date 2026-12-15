@@ -13,7 +13,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -662,6 +662,8 @@ async def test_password_recovery_allows_google_linking(client, factory, _mock_pr
     })
     assert signup.status_code == 201
     user_id = signup.json()["id"]
+    async with factory.begin() as s:  # 로그인 차단 도입 전에 가입해 미인증으로 로그인하던 계정
+        await s.execute(update(User).values(email_verification_required=False))
     previous_login = await client.post("/auth/login", json=credentials)
     assert previous_login.status_code == 200
     previous_refresh = previous_login.cookies["refresh_token"]

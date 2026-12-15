@@ -78,7 +78,7 @@ def issue_access(user) -> str:
     claims = {
         "sub": str(user.id),  # 사용자 id (문자열)
         "email": email,
-        # 발급 시점의 값 → 인증을 마친 직후에는 갱신하거나 다시 로그인해야 True가 됨
+        # 발급 시점의 값 → 로그인한 상태에서 인증을 마쳤으면 갱신하거나 다시 로그인해야 True가 됨
         "email_verified": bool(email and getattr(user, "email_verified_at", None)),
         "iat": now,  # 발급 시각 (UNIX 초)
         "exp": now + _access_ttl(),  # 만료 시각 (UNIX 초)

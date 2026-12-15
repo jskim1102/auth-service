@@ -47,8 +47,11 @@ export const verifyEmail = (token, access) =>
 export const resendVerification = (email) => post('/auth/email/verify/resend', { email })
 
 // POST /auth/login {identifier,password} -> {access_token} (+ refresh httpOnly cookie)
-export const login = (identifier, password) =>
-  post('/auth/login', { identifier, password })
+// verification_token (mail link) verifies the email in the same request; 400 = unusable token
+// (an already verified account signs in regardless of the token).
+// 403 {detail: {code: email_not_verified}} = right password, email not verified yet.
+export const login = (identifier, password, verification_token) =>
+  post('/auth/login', { identifier, password, verification_token })
 
 // POST /auth/logout -> 204 (revokes refresh)
 export const logout = () => post('/auth/logout', {})

@@ -162,6 +162,7 @@ async def test_oauth_full_round_trip_real_provider_shape(client, factory, provid
     assert claims["sub"] == str(user.id)
     assert claims["email"] == user.email == expected_email
     assert (user.email_verified_at is not None) == (expected_email is not None)
+    assert user.email_verification_required is False
     assert identity.user_id == user.id and identity.provider == provider
     assert identity.email == EMAIL
     # one-time code 재사용은 실패

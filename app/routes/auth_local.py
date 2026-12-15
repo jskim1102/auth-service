@@ -11,7 +11,7 @@ from app.db import get_session
 from app.email import send_verification_email
 from app.models import AuthIdentity, User
 from app.refresh import issue_refresh, revoke_session
-from app.routes.auth_email import issue_verification
+from app.routes.auth_email import consume_verification, invalid_verification_token, issue_verification
 from app.security.events import log_event
 from app.security.hashing import hash_password_async, verify_password_async
 from app.security.mail_limits import limit_mail_ip, limit_mail_request
@@ -76,6 +76,8 @@ class LoginIn(BaseModel):
     # identifier = username 또는 email — 비어 있지 않은 일반 str로 둠
     identifier: str = Field(min_length=1)
     password: str = Field(min_length=1)
+    # 선택: 인증 메일 링크의 토큰 → 비밀번호가 맞으면 이메일 인증과 로그인을 함께 처리
+    verification_token: str | None = None
 
 
 # 로그아웃 요청 body
@@ -111,6 +113,7 @@ async def signup(
         email=body.email,
         username=body.username,
         password_hash=await hash_password_async(body.password),
+        email_verification_required=True,
     )
     session.add(user)
     try:
@@ -167,6 +170,9 @@ async def login(
     #    password_hash 조건: 확인하는 사이 재설정이 먼저 끝났으면 0 row → 로그인 거부
     user = None
     if account and account.password_hash and await verify_password_async(body.password, account.password_hash):
+        # 메일 토큰이 있으면 먼저 인증 처리 (자체 commit → 아래 lock과 겹치지 않음)
+        if body.verification_token:
+            await consume_verification(session, body.verification_token, account.id)
         user = await session.scalar(
             select(User)
             .where(User.id == account.id, User.password_hash == account.password_hash)
@@ -179,7 +185,18 @@ async def login(
         log_event("login_failed", request, account.id if account else None)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
 
-    # 3) 토큰 발급: access(JWT, DB 저장 없음) + refresh(새 chain, INSERT + commit → FOR SHARE lock 해제)
+    # 3) 이메일 인증 확인 — 비밀번호가 맞은 뒤에만 알려 줌 → 비밀번호를 모르면 인증 여부를 알 수 없음
+    if user.email_verified_at is None:
+        if body.verification_token:
+            # 로그인만 성공시키면 화면이 인증된 것으로 잘못 표시하므로 모든 미인증 계정에 400
+            raise invalid_verification_token()
+        if user.email_verification_required:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                {"code": "email_not_verified", "message": "email verification required"},
+            )
+
+    # 4) 토큰 발급: access(JWT, DB 저장 없음) + refresh(새 chain, INSERT + commit → FOR SHARE lock 해제)
     #    refresh는 httpOnly 쿠키로만 전달
     access = issue_access(user)
     refresh = await issue_refresh(session, user.id)

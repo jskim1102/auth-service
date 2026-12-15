@@ -53,7 +53,7 @@ class ResendIn(BaseModel):
 
 # 인증 토큰 소비 + 사용자 인증 표시를 한 문장으로 (CTE = WITH 절로 만든 임시 결과)
 # 1) consumed: 토큰 row를 조건부 UPDATE로 소비
-#    조건: 해시 일치 + 미사용 + 미만료 + 토큰 주인 = 로그인한 사용자(:user_id)
+#    조건: 해시 일치 + 미사용 + 미만료 + 토큰 주인 = 본인으로 확인된 사용자(:user_id)
 # 2) 소비된 row가 있을 때만 users.email_verified_at 기록
 #    COALESCE: 이미 인증된 시각이 있으면 유지 (첫 인증 시각 보존)
 # - 한 문장이라 "토큰은 소비됐는데 인증 표시는 안 된" 중간 상태가 없음
@@ -72,7 +72,34 @@ _VERIFY = text("""
 """)
 
 
-# POST /auth/email/verify
+async def consume_verification(session: AsyncSession, raw_token: str, user_id: int) -> bool:
+    """인증 토큰을 소비해 그 사용자의 이메일을 인증 처리하고, 성공했는지 돌려주는 함수 (commit 포함)"""
+
+    # 토큰 주인을 비밀번호로 확인된 본인(user_id)으로 제한하는 이유 (v1.1.1 "인증 링크는 로그인한 본인만")
+    # - 인증된 계정은 SNS 로그인과 합쳐짐 → 인증은 계정 비밀번호를 아는 본인만 해야 함
+    # - 예: 공격자가 피해자 이메일로 가입 → 피해자가 받은 인증 링크를 무심코 누름
+    #   → 비밀번호 확인이 없다면 공격자 계정이 "인증됨"이 되고, 피해자의 SNS 로그인이 공격자 계정에 합쳐짐
+    params = {"token_hash": _hash(raw_token), "user_id": user_id}
+    for _ in range(2):  # 원래 시도 + 재시도 1회
+        try:
+            verified_id = await session.scalar(_VERIFY, params)
+            await session.commit()
+            return verified_id is not None  # 0 row → 토큰 조건 불일치
+        except DBAPIError as exc:
+            await session.rollback()
+            # deadlock·serialization failure만 재시도, 그 외 DB 에러는 그대로 올림 (500)
+            if not _is_retryable(exc):
+                raise
+    return False
+
+
+def invalid_verification_token() -> HTTPException:
+    """인증 토큰이 무효일 때의 400 응답을 만드는 함수"""
+    return HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired verification token")
+
+
+# POST /auth/email/verify — 로그인한 미인증 계정용
+# 로그인이 막힌 새 계정은 /auth/login에 인증 토큰을 함께 보내 인증함
 @router.post("", status_code=status.HTTP_204_NO_CONTENT)
 async def verify_email(
     body: VerifyIn,
@@ -81,25 +108,8 @@ async def verify_email(
 ):
     """인증 메일의 토큰으로 로그인한 본인 계정의 이메일을 인증 처리하는 엔드포인트"""
 
-    # 토큰 주인을 로그인한 본인으로 제한하는 이유 (v1.1.1 "인증 링크는 로그인한 본인만")
-    # - 인증된 계정은 SNS 로그인과 합쳐짐 → 인증은 계정 비밀번호를 아는 본인만 해야 함
-    # - 예: 공격자가 피해자 이메일로 가입 → 피해자가 받은 인증 링크를 무심코 누름
-    #   → 로그인 요구가 없다면 공격자 계정이 "인증됨"이 되고, 피해자의 SNS 로그인이 공격자 계정에 합쳐짐
-    params = {"token_hash": _hash(body.token), "user_id": int(claims["sub"])}
-    for _ in range(2):  # 원래 시도 + 재시도 1회
-        try:
-            user_id = await session.scalar(_VERIFY, params)
-            await session.commit()
-            if user_id is not None:
-                return
-            break  # 0 row → 토큰 조건 불일치 → 아래 400
-        except DBAPIError as exc:
-            await session.rollback()
-            # deadlock·serialization failure만 재시도, 그 외 DB 에러는 그대로 올림 (500)
-            if not _is_retryable(exc):
-                raise
-    # 조건 불일치, 또는 재시도 가능한 에러가 두 번 연속 → 400
-    raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired verification token")
+    if not await consume_verification(session, body.token, int(claims["sub"])):
+        raise invalid_verification_token()
 
 
 # POST /auth/email/verify/resend
