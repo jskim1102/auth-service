@@ -146,10 +146,10 @@ async def test_sns_id_only_account_no_email_generic_202_no_hint(client, factory,
     assert rows == [] and sent == []
 
 
-# --- #30: app.email.send_reset_email의 SMTP 인증·STARTTLS를 env로 제어 -----------------
+# --- #30: app.email.send_reset_email의 SMTP 인증을 env로 제어 (암호화 방식은 test_email_delivery) ---
 @pytest.mark.asyncio
-async def test_email_mailhog_default_no_auth_no_tls(monkeypatch):
-    # 기본값(SMTP_USER/PASSWORD 없음, STARTTLS off) → MailHog 경로: 인증 인자 없음, start_tls False
+async def test_email_mailhog_default_no_auth(monkeypatch):
+    # SMTP_USER/PASSWORD 없음 → MailHog 경로: 인증 인자 없음
     # aiosmtplib.send 전송을 mock해서 인자를 기록
     import app.email as email_mod
 
@@ -159,7 +159,6 @@ async def test_email_mailhog_default_no_auth_no_tls(monkeypatch):
     monkeypatch.setenv("APP_BASE_URL", "http://localhost:5176")
     monkeypatch.delenv("SMTP_USER", raising=False)
     monkeypatch.delenv("SMTP_PASSWORD", raising=False)
-    monkeypatch.setenv("SMTP_STARTTLS", "false")
 
     captured = {}
 
@@ -170,7 +169,6 @@ async def test_email_mailhog_default_no_auth_no_tls(monkeypatch):
     monkeypatch.setattr(email_mod.aiosmtplib, "send", fake_send)
     await email_mod.send_reset_email("u@e.com", "tok")
     assert captured["hostname"] == "mailhog" and captured["port"] == 1025
-    assert captured["start_tls"] is False
     assert "username" not in captured and "password" not in captured
 
 
@@ -185,7 +183,6 @@ async def test_email_body_contains_clickable_reset_link(monkeypatch):
     monkeypatch.setenv("SMTP_FROM", "no-reply@auth.local")
     monkeypatch.setenv("APP_BASE_URL", "https://app.example.com")
     monkeypatch.delenv("SMTP_USER", raising=False)
-    monkeypatch.setenv("SMTP_STARTTLS", "false")
 
     sent_message = {}
 
@@ -201,8 +198,8 @@ async def test_email_body_contains_clickable_reset_link(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_email_real_smtp_passes_auth_and_starttls(monkeypatch):
-    # Gmail 방식: SMTP_USER/PASSWORD 설정 + STARTTLS true → send에 username·password·start_tls=True 전달
+async def test_email_real_smtp_passes_auth(monkeypatch):
+    # Gmail 방식: SMTP_USER/PASSWORD 설정 → send에 username·password 전달
     import app.email as email_mod
 
     monkeypatch.setenv("SMTP_HOST", "smtp.gmail.com")
@@ -211,7 +208,6 @@ async def test_email_real_smtp_passes_auth_and_starttls(monkeypatch):
     monkeypatch.setenv("APP_BASE_URL", "http://localhost:5176")
     monkeypatch.setenv("SMTP_USER", "you@gmail.com")
     monkeypatch.setenv("SMTP_PASSWORD", "app-password")
-    monkeypatch.setenv("SMTP_STARTTLS", "true")
 
     captured = {}
 
@@ -222,5 +218,4 @@ async def test_email_real_smtp_passes_auth_and_starttls(monkeypatch):
     monkeypatch.setattr(email_mod.aiosmtplib, "send", fake_send)
     await email_mod.send_reset_email("u@e.com", "tok")
     assert captured["hostname"] == "smtp.gmail.com" and captured["port"] == 587
-    assert captured["start_tls"] is True
     assert captured["username"] == "you@gmail.com" and captured["password"] == "app-password"

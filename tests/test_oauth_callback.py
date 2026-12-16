@@ -13,7 +13,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -189,6 +189,28 @@ async def test_callback_requires_matching_browser_without_consuming_state(client
     async with factory() as s:
         assert (await s.scalars(select(OAuthState.used))).one() is False
         assert (await s.scalars(select(OAuthCode))).all() == []
+
+
+async def test_overlapping_state_consumes_return_verifier(factory):
+    """첫 소비가 DB를 기다리는 동안 다른 소비가 먼저 끝나도 PKCE verifier를 돌려주는지 확인"""
+    # test_reset의 test_overlapping_resets_change_only_the_token_owner와 같은 문제 (verifier 대신 row 번호가 반환됨)
+    states = [await _seed_state(factory) for _ in range(3)]
+
+    async def consume(state):
+        """자기 연결로 state 하나를 소비하는 함수"""
+        async with factory() as s:
+            return await _consume_state(s, _hash(state), "google", _hash(BROWSER_NONCE))
+
+    async with factory() as blocking:
+        await blocking.execute(
+            select(OAuthState).where(OAuthState.state_hash == _hash(states[0])).with_for_update()
+        )
+        waiting = asyncio.create_task(consume(states[0]))
+        async with asyncio.timeout(5), factory() as s:
+            while not await s.scalar(text("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted)")):
+                await asyncio.sleep(0.01)
+        overtaking = await consume(states[1])
+    assert [await waiting, overtaking, await consume(states[2])] == ["verifier-xyz"] * 3
 
 
 # 1번 실패 → 재시도 성공, 2번 실패 → None이고 rollback돼 used=False
@@ -578,7 +600,9 @@ async def test_callback_no_email_returning_user_reused_by_uid(client, factory, _
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["local", "kakao"])
-async def test_callback_existing_email_links_new_provider_no_500(client, factory, _mock_provider, source):
+async def test_callback_existing_email_links_new_provider_no_500(
+    client, factory, _mock_provider, security_events, source
+):
     """인증된 기존 계정(local 또는 카카오)과 같은 검증된 email의 구글 로그인 → 그 계정에 합쳐지고 500 없음"""
     verified_at = datetime.now(timezone.utc)
     async with factory() as s:
@@ -602,6 +626,10 @@ async def test_callback_existing_email_links_new_provider_no_500(client, factory
     assert users[0].email_verified_at == verified_at
     assert (issued_code.user_id, issued_code.code_hash) == (existing_id, _hash(code))
     assert ident.user_id == existing_id  # 기존 사용자에 연결
+
+    # 연결된 뒤의 로그인은 기록하지 않음 → 이벤트는 처음 연결할 때 한 번
+    assert (await _cb(client, "google", await _seed_state(factory, "google"))).status_code == 302
+    assert [(e["event"], e["user_id"]) for e in security_events] == [("sns_auto_link", existing_id)]
 
 
 @pytest.mark.asyncio
@@ -634,9 +662,11 @@ async def test_password_recovery_allows_google_linking(client, factory, _mock_pr
     })
     assert signup.status_code == 201
     user_id = signup.json()["id"]
+    async with factory.begin() as s:  # 로그인 차단 도입 전에 가입해 미인증으로 로그인하던 계정
+        await s.execute(update(User).values(email_verification_required=False))
     previous_login = await client.post("/auth/login", json=credentials)
     assert previous_login.status_code == 200
-    previous_refresh = previous_login.json()["refresh_token"]
+    previous_refresh = previous_login.cookies["refresh_token"]
     client.cookies.clear()
 
     verify = await client.post("/auth/email/verify", json={"token": mail_token("verify-email")})

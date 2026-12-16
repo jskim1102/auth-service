@@ -5,7 +5,7 @@ import sys
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import inspect, select, text
+from sqlalchemy import insert, inspect, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models import AuthIdentity, User
@@ -166,14 +166,13 @@ async def test_backfill_provider_verified_emails():
                     ("local", "local"), ("naver", "naver"), ("google", "google"),
                     ("kakao", "kakao"), ("id-only", "kakao"), ("verified", "google"),
                 ]:
-                    user = User(
+                    # 옛 schema에 없는 컬럼을 읽지 않도록 값을 준 컬럼만 INSERT
+                    user_id = await session.scalar(insert(User).values(
                         username=name,
                         email=None if name == "id-only" else f"{name}@example.com",
                         email_verified_at=prior if name == "verified" else None,
-                    )
-                    session.add(user)
-                    await session.flush()
-                    session.add(AuthIdentity(user_id=user.id, provider=provider, provider_uid=name))
+                    ).returning(User.id))
+                    session.add(AuthIdentity(user_id=user_id, provider=provider, provider_uid=name))
         finally:
             up = _alembic("upgrade", "head")
             assert up.returncode == 0, up.stderr
@@ -185,6 +184,9 @@ async def test_backfill_provider_verified_emails():
         assert times["google"] is not None and times["kakao"] is not None
         assert times["local"] is times["naver"] is times["id-only"] is None
         assert times["verified"] == prior
+        # 이미 있던 계정은 로그인 차단과 자동 삭제 대상이 아님
+        async with sessions() as session:
+            assert set(await session.scalars(select(User.email_verification_required))) == {False}
     finally:
         await engine.dispose()
 
@@ -210,12 +212,12 @@ async def test_clear_legacy_naver_emails():
         try:
             async with sessions.begin() as session:
                 for name, providers, password_hash, verified_at in accounts:
-                    user = User(username=name, email=f"{name}@example.com",
-                                password_hash=password_hash, email_verified_at=verified_at)
-                    session.add(user)
-                    await session.flush()
+                    user_id = await session.scalar(insert(User).values(
+                        username=name, email=f"{name}@example.com",
+                        password_hash=password_hash, email_verified_at=verified_at,
+                    ).returning(User.id))
                     for provider in providers:
-                        session.add(AuthIdentity(user_id=user.id, provider=provider, provider_uid=name,
+                        session.add(AuthIdentity(user_id=user_id, provider=provider, provider_uid=name,
                                                  email=f"contact-{name}@example.com"))
         finally:
             up = _alembic("upgrade", "head")
@@ -234,3 +236,18 @@ async def test_clear_legacy_naver_emails():
             }
     finally:
         await engine.dispose()
+
+
+async def test_cleanup_and_user_lookup_columns_are_indexed():
+    """만료 row 삭제와 사용자별 refresh 조회에 쓰는 컬럼에 index가 있는지 확인"""
+    def indexed(insp):
+        """(테이블, index 컬럼) 쌍을 모으는 함수"""
+        return {(t, tuple(ix["column_names"])) for t in insp.get_table_names() for ix in insp.get_indexes(t)}
+
+    expected = {(t, ("expires_at",)) for t in (
+        "refresh_tokens", "password_resets", "email_verifications", "oauth_states", "oauth_codes",
+    )} | {("refresh_tokens", ("user_id",))}
+    assert expected <= await _inspect(indexed)
+    # 모델과 DB 스키마가 같아야 함
+    check = _alembic("check")
+    assert check.returncode == 0, check.stderr

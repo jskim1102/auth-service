@@ -24,7 +24,7 @@ async def jwks():
 async def verify(
     authorization: str | None = Header(default=None),
 ):
-    """Bearer access token을 검사하고 claim(sub·email·iat·exp)을 돌려주는 엔드포인트"""
+    """Bearer access token을 검사하고 claim(sub·email·email_verified·iat·exp)을 돌려주는 엔드포인트"""
 
     # Authorization: Bearer로만 받음 — ?token= query 경로는 제거됨 (#29)
     # → 토큰이 URL·access log·Referer header에 남지 않음

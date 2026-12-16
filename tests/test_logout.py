@@ -1,16 +1,18 @@
 """phase4.ckpt2 #3 — POST /auth/logout 검증 (F6)"""
+import asyncio
 import uuid
 
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.db import get_session, make_engine
 from app.models import RefreshToken, User
-from app.refresh import _hash, issue_refresh
+from app.refresh import _hash, issue_refresh, revoke_session, rotate_refresh
 from app.routes.auth_local import router
 from tests.test_migration import _async_test_url
 
@@ -90,27 +92,65 @@ async def test_logout_unknown_token_still_204(client):
 
 
 @pytest.mark.asyncio
-async def test_logout_does_not_burn_chain(client, factory, user):
-    # chain 하나에 살아 있는 토큰 둘 (rotation이 만든 형제 토큰을 흉내)
-    # 하나를 로그아웃해도 형제는 revoke되면 안 됨 — 그건 chain revoke(재사용 경로)만 가능
+async def test_logout_with_rotated_token_revokes_whole_login(client, factory, user):
+    # 공격자가 먼저 갱신해 새 토큰을 가진 상황 — 사용자는 이미 교체된 옛 토큰으로 로그아웃
     async with factory() as s:
-        raw1 = await issue_refresh(s, user.id)
-        chain_id = (
-            await s.execute(
-                select(RefreshToken.chain_id).where(
-                    RefreshToken.token_hash == _hash(raw1)
-                )
-            )
-        ).scalar_one()
-        raw2 = await issue_refresh(s, user.id, chain_id=chain_id)  # 같은 chain의 형제 토큰
+        old = await issue_refresh(s, user.id)
+        current = await rotate_refresh(s, old)
 
-    resp = await client.post("/auth/logout", json={"refresh_token": raw1})
+    resp = await client.post("/auth/logout", json={"refresh_token": old})
     assert resp.status_code == 204
+    assert (await _row(factory, current)).revoked is True
 
-    row1 = await _row(factory, raw1)
-    row2 = await _row(factory, raw2)
-    assert row1.revoked is True       # 로그아웃한 토큰은 revoke
-    assert row2.revoked is False      # 같은 chain의 형제는 그대로 (chain revoke 없음)
+
+@pytest.mark.asyncio
+async def test_logout_keeps_other_logins(client, factory, user):
+    # 같은 사용자의 다른 로그인(다른 chain)은 그대로
+    async with factory() as s:
+        raw = await issue_refresh(s, user.id)
+        other = await issue_refresh(s, user.id)
+
+    resp = await client.post("/auth/logout", json={"refresh_token": raw})
+    assert resp.status_code == 204
+    assert (await _row(factory, other)).revoked is False
+
+
+@pytest.mark.asyncio
+async def test_logout_revokes_successor_of_concurrent_rotation(client, factory, user, monkeypatch, security_events):
+    # 로그아웃이 갱신의 row lock을 기다리는 사이 commit된 후속 토큰도 revoke되는지 확인
+    async with factory() as rotating:
+        raw = await issue_refresh(rotating, user.id)
+        commit = rotating.commit
+        monkeypatch.setattr(rotating, "commit", rotating.flush)  # commit 대신 flush → rotation의 row lock 유지
+        successor = await rotate_refresh(rotating, raw)
+        # 이 연결(rotating)이 막고 있는 다른 backend가 있는지 = 로그아웃이 lock 대기 중인지
+        waiting = text("""
+            SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+        """)
+        logout = asyncio.create_task(client.post("/auth/logout", json={"refresh_token": raw}))
+        try:
+            async with asyncio.timeout(5):
+                while not await rotating.scalar(waiting):
+                    await asyncio.sleep(0.01)
+        finally:
+            await commit()
+            resp = await logout
+    assert resp.status_code == 204
+    assert (await _row(factory, successor)).revoked is True
+    assert security_events == []  # 정상 토큰으로 로그아웃한 것 → 재사용이 아님
+
+
+@pytest.mark.asyncio
+async def test_logout_db_failure_is_not_reported_as_success(factory, user):
+    # revoke하지 못했으면 예외가 올라와야 함 (→500) — 삼키면 세션이 살아 있는데 204가 나감
+    async with factory() as blocking, factory() as s:
+        raw = await issue_refresh(blocking, user.id)
+        await blocking.execute(select(RefreshToken).with_for_update())
+        await s.execute(text("SET lock_timeout = '100ms'"))
+        await s.commit()
+        with pytest.raises(DBAPIError):
+            await revoke_session(s, raw)
 
 
 @pytest.mark.asyncio
@@ -126,8 +166,35 @@ async def test_logout_from_cookie_revokes_with_empty_body(client, factory, user)
     assert row.revoked is True
 
 
+@pytest.mark.parametrize("path", ["/auth", "/"])  # '/'는 이전 버전이 발급한 쿠키
+async def test_logout_removes_the_browser_cookie(client, factory, user, path):
+    async with factory() as s:
+        raw = await issue_refresh(s, user.id)
+    client.base_url = "https://auth.example"
+    client.cookies.set("refresh_token", raw, domain="auth.example", path=path)
+    assert (await client.post("/auth/logout")).status_code == 204
+    assert not list(client.cookies.jar)
+    assert (await _row(factory, raw)).revoked is True
+
+
 @pytest.mark.asyncio
 async def test_logout_no_cookie_no_body_still_204(client):
     # 어디에도 refresh 없음 → 그래도 204 (idempotent, enumeration 없음), 422 아님
     resp = await client.post("/auth/logout", json={})
     assert resp.status_code == 204
+
+
+async def test_logout_with_rotated_token_is_logged_as_reuse(client, factory, user, security_events):
+    async with factory() as s:
+        old = await issue_refresh(s, user.id)
+        await rotate_refresh(s, old)
+    await client.post("/auth/logout", json={"refresh_token": old})
+    assert [(e["event"], e["user_id"]) for e in security_events] == [("refresh_reuse", user.id)]
+
+
+async def test_normal_logout_is_not_logged(client, factory, user, security_events):
+    async with factory() as s:
+        raw = await issue_refresh(s, user.id)
+    for _ in range(2):  # 두 번째는 이미 끝난 세션의 토큰
+        await client.post("/auth/logout", json={"refresh_token": raw})
+    assert security_events == []

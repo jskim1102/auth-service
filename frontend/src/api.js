@@ -30,14 +30,28 @@ async function get(path, token) {
 export const signup = (username, email, password) =>
   post('/auth/signup', { username, email, password })
 
+// Signup/reset 422 with {detail: {code}} = password rejected by policy.
+// Length/format errors use an array detail, so this returns undefined for them.
+const PASSWORD_REJECTIONS = {
+  password_breached: '유출된 적이 있는 비밀번호예요. 다른 비밀번호를 사용하세요.',
+  password_contains_identity: '비밀번호에 아이디나 이메일 앞부분을 넣을 수 없어요.',
+}
+export async function passwordRejection(res) {
+  const body = await res.json().catch(() => null)
+  return PASSWORD_REJECTIONS[body?.detail?.code]
+}
+
 export const refreshAccess = () => post('/auth/token/refresh', {})
 export const verifyEmail = (token, access) =>
   post('/auth/email/verify', { token }, { Authorization: `Bearer ${access}` })
 export const resendVerification = (email) => post('/auth/email/verify/resend', { email })
 
-// POST /auth/login {identifier,password} -> {access_token} (+ refresh httpOnly cookie & body)
-export const login = (identifier, password) =>
-  post('/auth/login', { identifier, password })
+// POST /auth/login {identifier,password} -> {access_token} (+ refresh httpOnly cookie)
+// verification_token (mail link) verifies the email in the same request; 400 = unusable token
+// (an already verified account signs in regardless of the token).
+// 403 {detail: {code: email_not_verified}} = right password, email not verified yet.
+export const login = (identifier, password, verification_token) =>
+  post('/auth/login', { identifier, password, verification_token })
 
 // POST /auth/logout -> 204 (revokes refresh)
 export const logout = () => post('/auth/logout', {})
@@ -64,5 +78,5 @@ export const oauthAuthorizeUrl = (provider) => `${BASE}/auth/oauth/${provider}/a
 
 // After the callback redirects back to /auth/callback?code=..., exchange the
 // short-lived single-use code for tokens. POST /auth/oauth/exchange {code} ->
-// {access_token, refresh_token} (spec F8, dev tasks #68/#69).
+// {access_token} (+ refresh httpOnly cookie) (spec F8, dev tasks #68/#69).
 export const exchangeOAuthCode = (code) => post('/auth/oauth/exchange', { code })

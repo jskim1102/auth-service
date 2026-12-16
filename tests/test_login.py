@@ -6,6 +6,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.db import get_session, make_engine
@@ -64,9 +65,7 @@ async def test_login_by_username_returns_tokens(client, seeded_user):
         json={"identifier": seeded_user["username"], "password": seeded_user["password"]},
     )
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["access_token"]
-    assert body["refresh_token"]
+    assert list(resp.json()) == ["access_token"]
 
 
 @pytest.mark.asyncio
@@ -96,17 +95,17 @@ async def test_email_login_uses_only_email_owner(client, factory, seeded_user):
 
 
 @pytest.mark.asyncio
-async def test_login_sets_httponly_refresh_cookie_equal_to_body(client, seeded_user):
+async def test_login_returns_refresh_only_in_httponly_auth_cookie(client, seeded_user):
     resp = await client.post(
         "/auth/login",
         json={"identifier": seeded_user["email"], "password": seeded_user["password"]},
     )
     assert resp.status_code == 200
-    body_refresh = resp.json()["refresh_token"]
-    # 쿠키가 설정되고, httpOnly이고, body의 refresh와 같은 값이어야 함
-    set_cookie = resp.headers.get("set-cookie", "")
-    assert "httponly" in set_cookie.lower()
-    assert resp.cookies.get("refresh_token") == body_refresh
+    assert resp.cookies.get("refresh_token") not in (None, *resp.json().values())
+    # 옛 '/' 경로 쿠키는 삭제하고 '/auth'에만 새로 설정
+    deleted, created = [h.lower() for h in resp.headers.get_list("set-cookie")]
+    assert "max-age=0" in deleted and "path=/;" in deleted
+    assert "httponly" in created and "path=/auth;" in created
 
 
 @pytest.mark.asyncio
@@ -157,3 +156,24 @@ async def test_login_unknown_identifier_returns_401(client):
         json={"identifier": "nobody@nowhere.com", "password": "whatever"},
     )
     assert resp.status_code == 401
+
+
+async def test_failed_login_is_logged_without_input(client, security_events, seeded_user, factory):
+    async with factory() as s:
+        user_id = await s.scalar(select(User.id).where(User.email == seeded_user["email"]))
+
+    wrong = {"identifier": seeded_user["email"], "password": "wrong-pass-123"}
+    unknown = {"identifier": "nobody@e.com", "password": "wrong-pass-123"}
+    for body in (wrong, unknown):
+        assert (await client.post("/auth/login", json=body)).status_code == 401
+
+    assert [(e["event"], e["user_id"]) for e in security_events] == [
+        ("login_failed", user_id), ("login_failed", None),
+    ]
+    assert all(set(e) == {"event", "ts", "ip", "user_id"} for e in security_events)
+
+
+async def test_successful_login_is_not_logged(client, security_events, seeded_user):
+    body = {"identifier": seeded_user["email"], "password": seeded_user["password"]}
+    assert (await client.post("/auth/login", json=body)).status_code == 200
+    assert security_events == []

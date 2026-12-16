@@ -198,7 +198,7 @@ def _normalize_userinfo(provider_name: str, data: dict) -> dict:
             "email_verified": _is_verified(data.get("email_verified")),
         }
     if provider_name == "kakao":
-        # 카카오: {id, kakao_account: {email, is_email_verified, profile: {nickname}, ...}}
+        # 카카오: {id, kakao_account: {email, is_email_valid, is_email_verified, profile: {nickname}, ...}}
         uid = data.get("id")
         if not uid:
             raise ProviderError("kakao userinfo missing id")
@@ -207,7 +207,10 @@ def _normalize_userinfo(provider_name: str, data: dict) -> dict:
         return {
             "provider_uid": str(uid),
             "email": account.get("email"),
-            "email_verified": _is_verified(account.get("is_email_verified")),
+            # is_email_valid가 거짓이면 그 email이 다른 카카오 계정으로 넘어간 것 → 지금 주인이 아닐 수 있음
+            "email_verified": (
+                _is_verified(account.get("is_email_valid")) and _is_verified(account.get("is_email_verified"))
+            ),
             # 앱의 profile_nickname 동의 항목이 켜져 있을 때만 있음 (KAKAO_SCOPE=profile_nickname)
             # users.username을 채우는 데 사용
             "nickname": profile.get("nickname") or None,

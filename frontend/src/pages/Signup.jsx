@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { signup } from '../api.js'
+import { passwordRejection, signup } from '../api.js'
 import { Field, Notice } from '../components.jsx'
 import ResendVerification from '../ResendVerification.jsx'
 
@@ -24,7 +24,8 @@ export default function Signup() {
       } else if (res.status === 409) {
         setNotice({ status: 'error', text: '가입 실패 — 아이디/이메일이 이미 사용 중일 수 있습니다.' })
       } else if (res.status === 422) {
-        setNotice({ status: 'error', text: '아이디(3 ~ 64자, @ 없이) · 이메일 · 비밀번호(8 ~ 128자)를 확인하세요.' })
+        const text = await passwordRejection(res)
+        setNotice({ status: 'error', text: text ?? '아이디(3 ~ 64자, @ 없이) · 이메일 · 비밀번호(8 ~ 128자)를 확인하세요.' })
       } else {
         setNotice({ status: 'error', text: '가입하지 못했어요. 잠시 후 다시 시도하세요.' })
       }
@@ -40,7 +41,7 @@ export default function Signup() {
       <section className="card">
         <h1>가입 완료</h1>
         <p className="card-help">
-          {registeredEmail}로 보낸 메일의 링크로 인증하세요. 인증 전에도 아이디 · 비밀번호 로그인은 됩니다.
+          {registeredEmail}로 보낸 메일의 링크로 인증하세요. 인증을 마치면 로그인할 수 있어요.
         </p>
         <ResendVerification registeredEmail={registeredEmail} />
         <p className="card-links"><Link to="/">로그인하기</Link></p>

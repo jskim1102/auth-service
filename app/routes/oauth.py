@@ -19,6 +19,8 @@ from app.models import AuthIdentity, OAuthCode, OAuthState, User
 from app.oauth.providers import ProviderError, exchange_code, fetch_userinfo, get_provider
 from app.refresh import _is_retryable, issue_refresh
 from app.routes.auth_local import _cookie_secure, _set_refresh_cookie
+from app.security.events import log_event
+from app.security.middleware import limiter, oauth_limit, proxy_configured
 from app.security.redirects import is_allowed_redirect
 from app.tokens import issue_access
 
@@ -62,6 +64,8 @@ async def _consume_state(session: AsyncSession, state_hash: str, provider: str, 
         )
         .values(used=True)
         .returning(OAuthState.code_verifier)
+        # 지우면 안 됨: 동시 요청이 겹칠 때 verifier 자리에 id를 돌려줄 수 있음 (auth_reset.reset 참고)
+        .execution_options(synchronize_session=False)
     )
 
     # 원래 시도 + deadlock·serialization 재시도 1회 (#10/#15 계열)
@@ -101,6 +105,10 @@ def _callback_uri(request: Request, provider_name: str) -> str:
 
 # GET /auth/oauth/{provider}/authorize — 1단계, 브라우저 이동으로 호출
 @router.get("/{provider}/authorize")
+# 시작할 때마다 oauth_states에 row가 쌓임 → IP별로 제한
+# - shared_limit: limit은 URL마다 따로 세므로 제공자를 바꿔 가며 네 배까지 통과함
+# - 프록시 설정이 없으면 모든 사용자가 한 IP로 보여 서로를 막게 됨 → 적용하지 않음
+@limiter.shared_limit(oauth_limit, scope="oauth-authorize", exempt_when=lambda: not proxy_configured())
 async def authorize(
     provider: str,
     request: Request,
@@ -350,6 +358,7 @@ async def callback(
     verified_email = raw_email if (raw_email and profile.get("email_verified")) else None
 
     # 7) 사용자 결정 — 세 갈래
+    auto_linked = False
     identity = (
         await session.execute(
             select(AuthIdentity).where(
@@ -391,6 +400,7 @@ async def callback(
                 return _callback_redirect(f"{success_url}{sep}error=account_exists_unverified")
             # 인증된 기존 계정 → 계정 합치기 (아래 8)에서 identity 추가)
             user_id = existing.id
+            auto_linked = True
     else:
         # 7-c) id-only 가입 (#26): email 없음 또는 미검증 (예: 카카오 심사 전, Apple Hide-My-Email, 네이버)
         #      email NULL인 사용자 생성, (provider, uid)로만 식별
@@ -416,7 +426,7 @@ async def callback(
         await _backfill_username(session, user_id, username_hint, provider_uid)
 
     # 10) 짧은 수명의 one-time code만 발급 (여기서는 토큰도 쿠키도 없음) + commit
-    #     host는 이 code를 들고 /auth/oauth/exchange를 호출 → exchange가 access+refresh와 refresh 쿠키의
+    #     host는 이 code를 들고 /auth/oauth/exchange를 호출 → exchange가 access token과 refresh 쿠키의
     #     유일한 발급처 → callback에서 refresh를 발급했다가 exchange가 대체해 버려지는 고아 refresh가 없음 (#28 P1)
     one_time = secrets.token_urlsafe(32)
     session.add(
@@ -429,6 +439,8 @@ async def callback(
     )
     # 7)~10)의 변경(사용자·identity·username·email·code)을 여기서 한 번에 commit
     await session.commit()
+    if auto_linked:
+        log_event("sns_auto_link", request, user_id)
 
     # 11) host 주소로 302 (?code=...) + nonce 쿠키 삭제
     location = f"{success_url}{sep}{urlparse.urlencode({'code': one_time})}"
@@ -445,7 +457,7 @@ class ExchangeIn(BaseModel):
 #   일시적으로 0 row → NoResultFound → 500 → 사용자가 토큰 없이 남음
 # - UPDATE ... RETURNING CTE와 users JOIN을 같은 문장에서 → 소비와 함께 사용자를 원자적으로 반환
 #   → 이긴 쪽이 자기 사용자를 놓칠 수 없음
-# - 결과: (user_id, email) 1 row, 조건 불일치면 0 row
+# - 결과: (user_id, email, email_verified_at) 1 row, 조건 불일치면 0 row
 _CONSUME_CODE_AND_USER = text(
     """
     WITH consumed AS (
@@ -453,21 +465,21 @@ _CONSUME_CODE_AND_USER = text(
         WHERE code_hash = :code_hash AND used = false AND expires_at > now()
         RETURNING user_id
     )
-    SELECT u.id AS user_id, u.email AS email
+    SELECT u.id AS user_id, u.email AS email, u.email_verified_at AS email_verified_at
     FROM users u JOIN consumed c ON u.id = c.user_id
     """
 )
 
 
 async def _consume_code_and_user(session: AsyncSession, code_hash: str):
-    """one-time code를 소비하고 그 사용자의 (user_id, email)을 돌려주는 함수, 쓸 수 없는 code면 None"""
+    """one-time code를 소비하고 그 사용자의 (user_id, email, email_verified_at)을 돌려주는 함수, 쓸 수 없는 code면 None"""
 
     # 원래 시도 + deadlock·serialization 재시도 1회, 그래도 실패하면 예외 그대로 (500)
     for attempt in range(2):
         try:
             row = (await session.execute(_CONSUME_CODE_AND_USER, {"code_hash": code_hash})).first()
             await session.commit()
-            return row  # (user_id, email) 또는 None
+            return row  # (user_id, email, email_verified_at) 또는 None
         except DBAPIError as exc:
             await session.rollback()
             if attempt == 0 and _is_retryable(exc):
@@ -483,16 +495,16 @@ async def exchange(
     response: Response,
     session: AsyncSession = Depends(get_session),
 ):
-    """callback이 준 one-time code를 access token + refresh token으로 바꾸는 엔드포인트"""
+    """callback이 준 one-time code를 access token과 refresh 쿠키로 바꾸는 엔드포인트"""
     row = await _consume_code_and_user(session, _hash(body.code))
     if row is None:
         # 정말로 무효·만료·사용됨 (또는 사용자 없는 code — 실제론 불가능) → 400
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired code")
 
-    user_id, email = row
-    # issue_access는 .id와 .email만 읽음 → DB에 붙지 않은 임시 User로 충분
-    access = issue_access(User(id=user_id, email=email))
+    user_id, email, email_verified_at = row
+    # issue_access는 이 세 값만 읽음 → DB에 붙지 않은 임시 User로 충분
+    access = issue_access(User(id=user_id, email=email, email_verified_at=email_verified_at))
     # 새 chain으로 refresh 발급 (INSERT + commit)
     refresh = await issue_refresh(session, user_id)
     _set_refresh_cookie(response, refresh)
-    return {"access_token": access, "refresh_token": refresh}
+    return {"access_token": access}

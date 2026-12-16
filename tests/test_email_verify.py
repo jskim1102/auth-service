@@ -13,10 +13,10 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.db import get_session
-from app.models import EmailVerification, User
-from app.routes import auth_email, auth_local
+from app.models import EmailVerification, RefreshToken, User
+from app.routes import auth_email, auth_local, auth_reset
 from app.security.middleware import apply_security, limiter, reset_limit
-from app.tokens import issue_access
+from app.tokens import issue_access, verify_access
 from tests.test_migration import _async_test_url
 
 VERIFY = "/auth/email/verify"
@@ -44,6 +44,7 @@ async def client(factory, monkeypatch):
     apply_security(app)
     app.include_router(auth_local.router)
     app.include_router(auth_email.router)
+    app.include_router(auth_reset.router)
 
     async def session_per_request():
         """운영 get_session 대신 테스트 DB 세션을 요청마다 새로 주는 의존성 함수"""
@@ -84,8 +85,15 @@ async def signup_token(client, credentials, smtp_outbox):
 
 
 @pytest.fixture
-async def owner_headers(client, credentials, signup_token):
-    """가입한 계정으로 로그인해 Bearer access token header를 만들어 주는 fixture"""
+async def existing_account(factory, signup_token):
+    """가입한 계정을 로그인 차단 도입 전에 가입한 계정으로 바꾸는 fixture"""
+    async with factory.begin() as session:
+        await session.execute(update(User).values(email_verification_required=False))
+
+
+@pytest.fixture
+async def owner_headers(client, credentials, existing_account):
+    """도입 전에 가입한 미인증 계정으로 로그인해 Bearer access token header를 만들어 주는 fixture"""
     login = await client.post("/auth/login", json={
         "identifier": credentials["username"], "password": credentials["password"],
     })
@@ -109,6 +117,95 @@ async def test_signup_login_and_verify(client, factory, owner_headers, signup_to
     async with factory() as session:
         assert await session.scalar(select(User.email_verified_at)) is not None
         assert await session.scalar(select(EmailVerification.used)) is True
+
+
+def login(client, credentials, identifier="username", **body):
+    """아이디나 이메일로 로그인을 요청하는 함수"""
+    return client.post("/auth/login", json={
+        "identifier": credentials[identifier], "password": credentials["password"], **body,
+    })
+
+
+async def assert_still_unverified(factory):
+    """인증 토큰이 소모되지 않았고, 계정이 미인증이며, 세션이 만들어지지 않았는지 확인하는 함수"""
+    async with factory() as session:
+        assert (await session.scalars(select(EmailVerification.used))).one() is False
+        assert (await session.scalars(select(User.email_verified_at).where(User.username == "sample"))).one() is None
+        assert (await session.scalars(select(RefreshToken))).all() == []
+
+
+@pytest.mark.parametrize("identifier", ["username", "email"])
+async def test_new_account_cannot_login_before_verification(
+    client, factory, credentials, signup_token, security_events, identifier,
+):
+    response = await login(client, credentials, identifier)
+    assert response.status_code == 403
+    assert response.json() == {"detail": {"code": "email_not_verified", "message": "email verification required"}}
+    assert "set-cookie" not in response.headers
+    assert security_events == []  # 비밀번호는 맞았으므로 login_failed가 아님
+    await assert_still_unverified(factory)
+
+
+@pytest.mark.parametrize("with_token", [False, True])
+async def test_wrong_password_hides_verification_state(client, factory, credentials, signup_token, with_token):
+    body = {"verification_token": signup_token} if with_token else {}
+    response = await login(client, {**credentials, "password": "wrong-password"}, **body)
+    assert response.status_code == 401
+    assert response.json() == {"detail": "invalid credentials"}
+    await assert_still_unverified(factory)
+
+
+async def test_login_with_mailed_token_verifies_and_signs_in(client, factory, credentials, signup_token):
+    response = await login(client, credentials, verification_token=signup_token)
+    assert response.status_code == 200
+    assert response.cookies.get("refresh_token")
+    assert verify_access(response.json()["access_token"])["email_verified"] is True
+    async with factory() as session:
+        assert await session.scalar(select(User.email_verified_at)) is not None
+        assert await session.scalar(select(EmailVerification.used)) is True
+
+    # 인증된 뒤에는 토큰이 없거나 이미 쓰였어도 로그인됨
+    assert (await login(client, credentials)).status_code == 200
+    assert (await login(client, credentials, verification_token=signup_token)).status_code == 200
+
+
+@pytest.mark.parametrize("account", ["new", "existing"])
+@pytest.mark.parametrize("token", ["unknown", "expired", "other-account"])
+async def test_login_rejects_unusable_verification_token(client, factory, credentials, signup_token, account, token):
+    async with factory.begin() as session:
+        await session.execute(update(User).values(email_verification_required=account == "new"))
+        if token == "expired":
+            await session.execute(update(EmailVerification).values(expires_at=datetime.now(timezone.utc)))
+        if token == "other-account":
+            other = User(username="other", email="other@example.com")
+            session.add(other)
+            await session.flush()
+            await session.execute(update(EmailVerification).values(user_id=other.id))
+    response = await login(client, credentials, verification_token="unknown" if token == "unknown" else signup_token)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "invalid or expired verification token"}
+    assert "set-cookie" not in response.headers
+    await assert_still_unverified(factory)
+
+
+async def test_existing_unverified_account_keeps_signing_in(client, factory, credentials, signup_token, existing_account):
+    response = await login(client, credentials)
+    assert response.status_code == 200
+    assert verify_access(response.json()["access_token"])["email_verified"] is False
+    assert (await login(client, credentials, verification_token=signup_token)).status_code == 200
+    async with factory() as session:
+        assert await session.scalar(select(User.email_verified_at)) is not None
+
+
+async def test_password_reset_unblocks_login(client, credentials, signup_token, smtp_outbox):
+    assert (await client.post("/auth/password/reset-request", json={"identifier": "sample"})).status_code == 202
+    link, = [line for line in smtp_outbox[-1].get_content().splitlines() if "/reset?token=" in line]
+    changed = {**credentials, "password": secrets.token_urlsafe()}
+    reset = await client.post("/auth/password/reset", json={
+        "token": link.partition("token=")[2], "new_password": changed["password"],
+    })
+    assert reset.status_code == 204
+    assert (await login(client, changed)).status_code == 200
 
 
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer invalid"}])
@@ -184,8 +281,9 @@ async def test_resend(client, factory, credentials, signup_token, smtp_outbox, o
 async def test_resend_rate_limit(client):
     limiter.reset()
     try:
-        for _ in range(parse(reset_limit).amount):
-            response = await client.post(RESEND, json={"email": "missing@example.com"})
+        # 매번 다른 주소 → 수신 주소 한도가 아니라 이 라우트의 IP 한도를 확인
+        for n in range(parse(reset_limit).amount):
+            response = await client.post(RESEND, json={"email": f"missing-{n}@example.com"})
             assert response.status_code == 202
         response = await client.post(RESEND, json={"email": "missing@example.com"})
         assert response.status_code == 429

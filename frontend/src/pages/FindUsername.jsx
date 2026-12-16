@@ -17,6 +17,10 @@ export default function FindUsername() {
       // 202 carries an identical generic message whether or not the email exists
       // (no enumeration) — the username itself arrives by email, not in this response.
       const data = await res.json().catch(() => ({}))
+      if (res.status !== 202) {
+        setNotice({ status: 'error', text: '아이디 메일을 요청하지 못했어요. 잠시 후 다시 시도하세요.' })
+        return
+      }
       setNotice({
         status: 'ok',
         text: data.message || '해당 이메일로 가입된 계정이 있으면 아이디를 메일로 보냈습니다.',

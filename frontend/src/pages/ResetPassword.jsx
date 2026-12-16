@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { resetPassword } from '../api.js'
+import { passwordRejection, resetPassword } from '../api.js'
 import { Field, Notice } from '../components.jsx'
 
 export default function ResetPassword() {
@@ -24,7 +24,8 @@ export default function ResetPassword() {
       } else if (res.status === 400) {
         setNotice({ status: 'error', text: '재설정 실패 — 토큰이 만료되었거나 이미 사용되었습니다.' })
       } else if (res.status === 422) {
-        setNotice({ status: 'error', text: '새 비밀번호는 8 ~ 128자로 입력하세요.' })
+        const text = await passwordRejection(res)
+        setNotice({ status: 'error', text: text ?? '새 비밀번호는 8 ~ 128자로 입력하세요.' })
       } else {
         setNotice({ status: 'error', text: '비밀번호를 변경하지 못했어요. 잠시 후 다시 시도하세요.' })
       }

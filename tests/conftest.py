@@ -1,4 +1,6 @@
 """모든 테스트가 공유하는 준비 코드(.env 로딩, 메일 차단, DB 비우기), pytest가 가장 먼저 읽음"""
+import json
+import logging
 import os
 from pathlib import Path
 
@@ -37,6 +39,41 @@ def smtp_outbox(monkeypatch):
 
     monkeypatch.setattr("aiosmtplib.send", capture)
     return messages
+
+
+@pytest.fixture(autouse=True)
+def _no_breach_lookup(monkeypatch):
+    """모든 테스트에서 외부 유출 조회를 막는 fixture, 모든 비밀번호를 유출되지 않은 것으로 봄"""
+
+    async def not_breached(_password):
+        """외부로 요청하지 않는 가짜 조회 함수"""
+        return False
+
+    monkeypatch.setattr("app.security.password_policy.is_breached", not_breached)
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limits():
+    """앞 테스트의 요청 횟수가 이어져 429가 나지 않게 하는 fixture"""
+    from app.security import mail_limits
+    from app.security.middleware import limiter
+
+    limiter.reset()
+    mail_limits._ip_window._hits.clear()
+    mail_limits._address_window._hits.clear()
+
+
+@pytest.fixture
+def security_events():
+    """기록된 보안 이벤트를 dict로 모으기 위한 fixture"""
+    from app.security.events import logger
+
+    events = []
+    handler = logging.Handler()
+    handler.emit = lambda record: events.append(json.loads(record.getMessage()))
+    logger.addHandler(handler)
+    yield events
+    logger.removeHandler(handler)
 
 
 @pytest_asyncio.fixture(autouse=True)

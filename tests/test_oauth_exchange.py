@@ -77,7 +77,9 @@ async def test_exchange_returns_tokens_and_consumes_code(client, factory):
     resp = await client.post("/auth/oauth/exchange", json={"code": raw})
     assert resp.status_code == 200
     body = resp.json()
-    assert body["access_token"] and body["refresh_token"]
+    assert list(body) == ["access_token"]
+    cookie, = resp.cookies.jar
+    assert (cookie.name, cookie.path) == ("refresh_token", "/auth")
     assert verify_access(body["access_token"])["sub"] == str(uid)
     async with factory() as s:
         row = (await s.execute(select(OAuthCode).where(OAuthCode.code_hash == _hash(raw)))).scalar_one()
@@ -142,7 +144,7 @@ async def test_concurrent_exchange_winner_gets_tokens_never_500(factory):
                 assert cnt.get(400, 0) == N - 1, f"round {rnd}: expected {N-1}×400: {dict(cnt)}"
                 # 유일한 승자는 올바른 사용자의 유효한 토큰을 받아야 함
                 winner_body = next(body for s, body in results if s == 200)
-                assert winner_body["access_token"] and winner_body["refresh_token"]
+                assert winner_body["access_token"]
                 assert verify_access(winner_body["access_token"])["sub"] == str(uid)
     finally:
         await engine.dispose()

@@ -6,7 +6,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -72,21 +72,23 @@ async def test_refresh_from_body_returns_new_tokens(client, factory, user):
         raw = await issue_refresh(s, user.id)
     resp = await client.post("/auth/token/refresh", json={"refresh_token": raw})
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["access_token"]
-    assert body["refresh_token"]
-    assert body["refresh_token"] != raw  # 새 토큰으로 rotation됨
+    assert list(resp.json()) == ["access_token"]
+    assert resp.cookies.get("refresh_token") not in (None, raw)  # 새 토큰으로 rotation됨
 
 
 @pytest.mark.asyncio
-async def test_refresh_rotated_cookie_equals_body_and_httponly(client, factory, user):
+async def test_refresh_replaces_the_old_root_path_cookie(client, factory, user):
+    """이전 버전이 '/' 경로로 준 쿠키가 남아 있어도 세션이 이어지고, 쿠키가 둘로 늘지 않는지 확인"""
     async with factory() as s:
         raw = await issue_refresh(s, user.id)
-    resp = await client.post("/auth/token/refresh", json={"refresh_token": raw})
-    body_refresh = resp.json()["refresh_token"]
-    set_cookie = resp.headers.get("set-cookie", "")
-    assert "httponly" in set_cookie.lower()
-    assert resp.cookies.get("refresh_token") == body_refresh
+    client.base_url = "https://auth.example"  # Secure 쿠키를 되돌려 보내기 위함
+    client.cookies.set("refresh_token", raw, domain="auth.example", path="/")
+
+    for _ in range(2):  # 옛 쿠키로 한 번, 새 쿠키로 한 번
+        assert (await client.post("/auth/token/refresh")).status_code == 200
+        cookie, = client.cookies.jar
+        assert (cookie.path, cookie.secure, cookie.has_nonstandard_attr("HttpOnly")) == ("/auth", True, True)
+        assert cookie.value != raw
 
 
 @pytest.mark.asyncio
@@ -106,7 +108,7 @@ async def test_refresh_from_cookie_no_body_at_all(client, factory, user):
     client.cookies.set("refresh_token", raw)  # 클라이언트에 설정 (요청별 cookies= 인자는 deprecated)
     resp = await client.post("/auth/token/refresh")  # body 자체가 없음 (json= 없음)
     assert resp.status_code == 200
-    assert resp.json()["refresh_token"] != raw  # 새 토큰으로 rotation됨
+    assert resp.cookies.get("refresh_token") not in (None, raw)  # 새 토큰으로 rotation됨
 
 
 @pytest.mark.asyncio
@@ -216,3 +218,76 @@ async def test_concurrent_reuse_burn_never_raises_dbapi_deadlock(factory, user):
                 )
             ).scalars().all()
         assert all(r.revoked for r in rows)
+
+
+async def test_reuse_revokes_successor_committed_while_revoke_waits(factory, user, monkeypatch):
+    """chain revoke가 rotation의 row lock을 기다리는 사이 commit된 후속 토큰도 revoke되는지 확인"""
+    async with factory() as s:
+        first = await issue_refresh(s, user.id)
+        second = await rotate_refresh(s, first)
+
+    async def replay_first():
+        """이미 교체된 첫 토큰을 다시 제시하는 함수"""
+        async with factory() as s:
+            with pytest.raises(RefreshError):
+                await rotate_refresh(s, first)
+
+    async with factory() as rotating:
+        commit = rotating.commit
+        monkeypatch.setattr(rotating, "commit", rotating.flush)  # commit 대신 flush → rotation의 row lock 유지
+        successor = await rotate_refresh(rotating, second)
+        # 이 연결(rotating)이 막고 있는 다른 backend가 있는지 = chain revoke가 lock 대기 중인지
+        waiting = text("""
+            SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+        """)
+        replay = asyncio.create_task(replay_first())
+        try:
+            async with asyncio.timeout(5):
+                while not await rotating.scalar(waiting):
+                    await asyncio.sleep(0.01)
+        finally:
+            await commit()
+            await replay
+
+    assert (await _row(factory, successor)).revoked is True
+
+
+async def test_reuse_stays_refresh_error_when_chain_revoke_fails(factory, user):
+    """재사용 감지 중 chain revoke가 DB 에러로 실패해도 RefreshError(→401)인지 확인"""
+    async with factory() as blocking, factory() as s:
+        first = await issue_refresh(blocking, user.id)
+        await rotate_refresh(blocking, first)
+        await blocking.execute(select(RefreshToken).with_for_update())
+        await s.execute(text("SET lock_timeout = '100ms'"))
+        await s.commit()
+        with pytest.raises(RefreshError):
+            await rotate_refresh(s, first)
+
+
+async def test_reuse_is_logged_once_while_session_is_alive(client, factory, user, security_events):
+    async with factory() as s:
+        raw = await issue_refresh(s, user.id)
+        await rotate_refresh(s, raw)
+    # 첫 재사용이 세션을 끊음 → 두 번째부터는 이미 끝난 세션의 토큰
+    for _ in range(2):
+        assert (await client.post("/auth/token/refresh", json={"refresh_token": raw})).status_code == 401
+    assert [(e["event"], e["user_id"]) for e in security_events] == [("refresh_reuse", user.id)]
+
+
+async def test_reuse_after_session_expired_is_not_logged(client, factory, user, security_events):
+    async with factory() as s:
+        raw = await issue_refresh(s, user.id)
+        await rotate_refresh(s, raw)
+        await s.execute(update(RefreshToken).values(expires_at=func.now()))
+        await s.commit()
+    assert (await client.post("/auth/token/refresh", json={"refresh_token": raw})).status_code == 401
+    assert security_events == []
+
+
+async def test_unknown_or_expired_token_is_not_logged_as_reuse(client, factory, user, security_events):
+    async with factory() as s:
+        expired = await issue_refresh(s, user.id, ttl_seconds=-1)
+    for raw in ("not-a-real-token", expired):
+        assert (await client.post("/auth/token/refresh", json={"refresh_token": raw})).status_code == 401
+    assert security_events == []

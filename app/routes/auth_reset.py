@@ -4,7 +4,7 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import DBAPIError
@@ -15,8 +15,11 @@ from app.email import send_reset_email
 from app.models import PasswordReset, RefreshToken, User
 from app.refresh import _is_retryable  # deadlock·serialization SQLSTATE 판정의 기준 함수 (#10)
 from app.routes.auth_local import user_by_identifier
+from app.security.events import log_event
+from app.security.mail_limits import allow_reset_delivery, limit_mail_ip, limit_mail_request
 from app.security.middleware import limiter, reset_limit
-from app.security.hashing import hash_password
+from app.security.hashing import hash_password_async
+from app.security.password_policy import check_password
 
 router = APIRouter(prefix="/auth/password", tags=["auth"])
 
@@ -65,12 +68,16 @@ class ResetIn(BaseModel):
 
 
 # POST /auth/password/reset-request
-@router.post("/reset-request", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/reset-request", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(limit_mail_ip)])
 @limiter.limit(reset_limit)  # brute-force·스팸 방어 (F12), slowapi가 request 인자를 요구
 async def reset_request(
-    request: Request, body: ResetRequestIn, session: AsyncSession = Depends(get_session)
+    request: Request,
+    body: ResetRequestIn,
+    background_tasks: BackgroundTasks,
+    session: AsyncSession = Depends(get_session),
 ):
     """username 또는 email로 비밀번호 재설정 메일을 요청하는 엔드포인트"""
+    limit_mail_request("reset", body.identifier)
     user = await session.scalar(user_by_identifier(body.identifier))
 
     # 실제 계정이고 email이 있을 때만 토큰 + 메일 + 마스킹 힌트, 아니면 _GENERIC_ACCEPTED
@@ -87,8 +94,10 @@ async def reset_request(
             )
         )
         await session.commit()
-        # 2) 원문 토큰을 메일로 발송 — 응답 전에 await (실패하면 500, 토큰 row는 이미 commit됨)
-        await send_reset_email(user.email, raw_token)
+        # 2) 원문 토큰은 응답을 보낸 뒤 메일로 발송 → 메일 서버 장애가 응답에 영향을 주지 않음
+        #    수신 주소 한도를 넘었으면 메일만 생략하고 응답은 평소와 같게 함
+        if allow_reset_delivery(user.email):
+            background_tasks.add_task(send_reset_email, user.email, raw_token)
         return {"message": f"A reset email has been sent to {_mask_email(user.email)}."}
 
     return _GENERIC_ACCEPTED
@@ -96,19 +105,38 @@ async def reset_request(
 
 # POST /auth/password/reset
 @router.post("/reset", status_code=status.HTTP_204_NO_CONTENT)
-async def reset(body: ResetIn, session: AsyncSession = Depends(get_session)):
+async def reset(request: Request, body: ResetIn, session: AsyncSession = Depends(get_session)):
     """메일로 받은 재설정 토큰으로 새 비밀번호를 설정하는 엔드포인트"""
+
+    usable = (
+        PasswordReset.token_hash == _hash(body.token),
+        PasswordReset.used.is_(False),
+        PasswordReset.expires_at > func.now(),
+    )
+    # 쓸 수 없는 토큰이면 먼저 거부, 유출 조회와 해싱을 하는 동안에는 DB 연결을 잡지 않음
+    account = (
+        await session.execute(
+            select(User.username, User.email)
+            .join(PasswordReset, PasswordReset.user_id == User.id)
+            .where(*usable)
+        )
+    ).first()
+    await session.rollback()
+    if account is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired reset token")
+    # 비밀번호가 거부돼도 토큰은 소비하지 않음 → 같은 링크로 다시 시도 가능
+    await check_password(body.new_password, account.username, account.email)
+    password_hash = await hash_password_async(body.new_password)
 
     # 토큰 소비 문: 조건부 UPDATE ... RETURNING → 같은 토큰으로 동시에 와도 하나만 user_id를 받음
     consume = (
         update(PasswordReset)
-        .where(
-            PasswordReset.token_hash == _hash(body.token),
-            PasswordReset.used.is_(False),
-            PasswordReset.expires_at > func.now(),
-        )
+        .where(*usable)
         .values(used=True)
         .returning(PasswordReset.user_id)
+        # 지우면 안 됨: 기본값이면 SQLAlchemy가 RETURNING에 id를 덧붙이고, 동시 요청이 겹칠 때
+        # user_id 자리에 id를 돌려줄 수 있음 → 다른 사용자의 비밀번호가 바뀜
+        .execution_options(synchronize_session=False)
     )
     for attempt in range(2):  # 원래 시도 + deadlock·serialization 재시도 1회
         try:
@@ -126,7 +154,7 @@ async def reset(body: ResetIn, session: AsyncSession = Depends(get_session)):
                 await session.execute(
                     update(User).where(User.id == user_id)
                     .values(
-                        password_hash=hash_password(body.new_password),
+                        password_hash=password_hash,
                         email_verified_at=func.coalesce(
                             User.email_verified_at, case((User.email.is_not(None), func.now()))
                         ),
@@ -142,6 +170,7 @@ async def reset(body: ResetIn, session: AsyncSession = Depends(get_session)):
                     # - 그래서 새 문장으로 남은 활성 토큰을 다시 확인하고, 없을 때까지 반복
                     if await session.scalar(select(RefreshToken.id).where(*active).limit(1)) is None:
                         break
+            log_event("password_reset", request, user_id)
             return
         except DBAPIError as exc:
             # 두 번째 시도의 실패이거나 재시도 불가 에러면 그대로 올림 (500)

@@ -102,6 +102,15 @@ async def test_signup_duplicate_username_returns_409(client):
     assert resp.status_code == 409
 
 
+async def test_signup_matching_two_accounts_returns_409(client):
+    """email은 계정 A와, username은 계정 B와 겹치는 가입도 409인지 확인"""
+    account_a, account_b = _creds(), _creds()
+    for creds in (account_a, account_b):
+        assert (await client.post("/auth/signup", json=creds)).status_code == 201
+    resp = await client.post("/auth/signup", json=dict(account_a, username=account_b["username"]))
+    assert resp.status_code == 409
+
+
 @pytest.mark.asyncio
 async def test_signup_empty_password_422(client):
     # #29: 빈(또는 짧은) 비밀번호는 201로 만들어지지 않고 422로 거절돼야 함
