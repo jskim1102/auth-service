@@ -1,0 +1,9 @@
+# 배포마다 달라지는 값은 환경변수로 받음 (AuthSettings)
+spring:
+  main:
+    banner-mode: "off"
+  jpa:
+    # 켜면 한 요청의 여러 트랜잭션이 영속성 컨텍스트를 공유하여 이전 값을 읽음
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate

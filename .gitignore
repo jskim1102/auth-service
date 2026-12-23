@@ -7,6 +7,10 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# Gradle build output
+/.gradle/
+/build/
+
 # Frontend dependencies (designer scaffolds frontend/ in phase2)
 node_modules/
 
