@@ -2,6 +2,7 @@ package ai.deepi.auth.token;
 
 import ai.deepi.auth.common.config.AuthSettings;
 import ai.deepi.auth.common.text.PythonInteger;
+import ai.deepi.auth.common.web.ApiException;
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.JOSEObjectType;
 import com.nimbusds.jose.JWSAlgorithm;
@@ -19,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jspecify.annotations.Nullable;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import tools.jackson.core.JacksonException;
@@ -80,6 +82,15 @@ public class AccessTokenService {
             throw new InvalidTokenException();
         }
         return claims;
+    }
+
+    /** 검증한 claim의 사용자 번호 */
+    public static int userId(Map<String, @Nullable Object> claims) {
+        try {
+            return Integer.parseInt((String) claims.get("sub"));
+        } catch (NumberFormatException e) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "invalid token");
+        }
     }
 
     private Map<String, @Nullable Object> parseSigned(String token) {

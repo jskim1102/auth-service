@@ -25,4 +25,17 @@ public class AuthIdentity {
     private String email;
 
     protected AuthIdentity() {}
+
+    String getProvider() {
+        return provider;
+    }
+
+    /** 이메일과 비밀번호로 가입한 계정의 로그인 수단 */
+    public static AuthIdentity local(int userId, String email) {
+        AuthIdentity identity = new AuthIdentity();
+        identity.userId = userId;
+        identity.provider = "local";
+        identity.providerUid = email;
+        return identity;
+    }
 }

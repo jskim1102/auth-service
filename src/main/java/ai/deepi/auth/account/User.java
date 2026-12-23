@@ -7,6 +7,7 @@ import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import java.time.Instant;
+import org.jspecify.annotations.Nullable;
 
 /** 계정. created_at은 DB가 기록하므로 매핑하지 않음 */
 @Entity
@@ -33,4 +34,28 @@ public class User {
     private String passwordHash;
 
     protected User() {}
+
+    /** 이메일과 비밀번호로 가입한 계정. 이메일을 인증해야 로그인할 수 있음 */
+    public User(String email, String username, String passwordHash) {
+        this.email = email;
+        this.username = username;
+        this.passwordHash = passwordHash;
+        this.emailVerificationRequired = true;
+    }
+
+    public Integer getId() {
+        return id;
+    }
+
+    public @Nullable String getEmail() {
+        return email;
+    }
+
+    public @Nullable Instant getEmailVerifiedAt() {
+        return emailVerifiedAt;
+    }
+
+    public @Nullable String getUsername() {
+        return username;
+    }
 }
