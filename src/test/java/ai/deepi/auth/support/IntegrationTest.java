@@ -7,6 +7,7 @@ import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.ApplicationContextInitializer;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.core.env.EnumerablePropertySource;
@@ -20,6 +21,13 @@ public abstract class IntegrationTest {
 
     @Autowired
     protected JdbcClient db;
+
+    protected ApiClient api;
+
+    @BeforeEach
+    void connect(@LocalServerPort int port) {
+        api = new ApiClient(port);
+    }
 
     @BeforeEach
     void cleanTables() {
