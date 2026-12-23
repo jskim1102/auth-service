@@ -26,4 +26,10 @@ class OAuthCode {
     private boolean used;
 
     protected OAuthCode() {}
+
+    OAuthCode(String codeHash, int userId, Instant expiresAt) {
+        this.codeHash = codeHash;
+        this.userId = userId;
+        this.expiresAt = expiresAt;
+    }
 }

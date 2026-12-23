@@ -10,6 +10,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.OptimisticLockingFailureException;
 
 class TransactionRunnerTest extends IntegrationTest {
 
@@ -31,6 +32,31 @@ class TransactionRunnerTest extends IntegrationTest {
         assertThat(attempts).hasValue(expectedAttempts);
         // 실패한 시도의 변경은 남지 않음
         assertThat(userCount()).isEqualTo(succeeds ? 1 : 0);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"23505, 4, 5, true", "40P01, 4, 5, true", "40001, 1, 2, true", "23505, 5, 5, false", "23503, 1, 1, false"})
+    void 같은_값을_먼저_저장한_요청이_있거나_락_경쟁에서_지면_지정한_횟수까지_재실행(
+            String sqlState, int failures, int expectedAttempts, boolean succeeds) {
+        if (succeeds) {
+            assertThat(transactions.runRetryingConflict(5, () -> insertThenFail(sqlState, failures))).isEqualTo("done");
+        } else {
+            assertThatThrownBy(() -> transactions.runRetryingConflict(5, () -> insertThenFail(sqlState, failures)))
+                    .isInstanceOf(DataAccessException.class);
+        }
+
+        assertThat(attempts).hasValue(expectedAttempts);
+        assertThat(userCount()).isEqualTo(succeeds ? 1 : 0);
+    }
+
+    @Test
+    void 조회한_행이_사라졌다고_알리면_재실행() {
+        assertThat(transactions.runRetryingConflict(2, () -> {
+            if (attempts.incrementAndGet() == 1) {
+                throw new OptimisticLockingFailureException("deleted");
+            }
+            return "done";
+        })).isEqualTo("done");
     }
 
     @Test

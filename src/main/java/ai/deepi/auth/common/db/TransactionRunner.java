@@ -1,6 +1,7 @@
 package ai.deepi.auth.common.db;
 
 import java.util.function.Supplier;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -28,5 +29,24 @@ public class TransactionRunner {
             }
             throw e;
         }
+    }
+
+    /** 다른 요청이 같은 값을 먼저 저장했거나 락 경쟁에서 지면 전체를 다시 실행. 다시 조회하면 먼저 저장된 행을 찾음 */
+    public <T> T runRetryingConflict(int maxAttempts, Supplier<T> work) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return run(work);
+            } catch (RuntimeException e) {
+                if (attempt == maxAttempts || !isConflict(e)) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private static boolean isConflict(RuntimeException error) {
+        return error instanceof OptimisticLockingFailureException
+                || DatabaseErrors.isUniqueViolation(error)
+                || DatabaseErrors.isTransactionConflict(error);
     }
 }

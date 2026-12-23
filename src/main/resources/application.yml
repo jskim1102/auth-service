@@ -54,3 +54,20 @@ logging:
 auth:
   # 테스트에서 대역 서버로 바꾸는 외부 주소
   breached-password-url: https://api.pwnedpasswords.com/range/
+  providers:
+    naver:
+      authorize-url: https://nid.naver.com/oauth2.0/authorize
+      token-url: https://nid.naver.com/oauth2.0/token
+      user-url: https://openapi.naver.com/v1/nid/me
+    kakao:
+      authorize-url: https://kauth.kakao.com/oauth/authorize
+      token-url: https://kauth.kakao.com/oauth/token
+      user-url: https://kapi.kakao.com/v2/user/me
+    google:
+      authorize-url: https://accounts.google.com/o/oauth2/v2/auth
+      token-url: https://oauth2.googleapis.com/token
+      user-url: https://openidconnect.googleapis.com/v1/userinfo
+    github:
+      authorize-url: https://github.com/login/oauth/authorize
+      token-url: https://github.com/login/oauth/access_token
+      user-url: https://api.github.com/user

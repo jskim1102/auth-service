@@ -43,6 +43,11 @@ public class User {
         this.emailVerificationRequired = true;
     }
 
+    /** 확인된 이메일이 없는 SNS 계정 */
+    public static User withoutEmail() {
+        return new User();
+    }
+
     public Integer getId() {
         return id;
     }

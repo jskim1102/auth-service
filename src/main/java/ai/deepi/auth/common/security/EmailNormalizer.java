@@ -1,5 +1,8 @@
 package ai.deepi.auth.common.security;
 
+import static ai.deepi.auth.common.text.UnicodeText.SPACE;
+
+import ai.deepi.auth.common.text.UnicodeText;
 import com.ibm.icu.text.IDNA;
 import com.ibm.icu.text.UnicodeSet;
 import java.nio.charset.StandardCharsets;
@@ -16,16 +19,13 @@ public final class EmailNormalizer {
     private static final int MAX_INPUT_LENGTH = 2048;
     private static final int MAX_EMAIL_BYTES = 254;
 
-    // Java의 \s, \w, strip()은 Python과 범위가 달라 직접 나열
-    private static final String SPACE =
-            "[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+    // Java의 \w는 Python과 범위가 달라 직접 나열
     private static final String NAME = "[\\p{L}\\p{N}_.!#$%&'*+\\-/=?^`{|}~]+";
 
     // 이름 <주소> 형식
     private static final Pattern NAMED = Pattern.compile(
             SPACE + "*(?:(?:" + NAME + SPACE + "+)*" + NAME + "|\"[\\s\\S]+\")?" + SPACE + "*<(.+)>" + SPACE + "*",
             Pattern.DOTALL);
-    private static final Pattern SURROUNDING_SPACE = Pattern.compile("^" + SPACE + "+|" + SPACE + "+$");
 
     private static final String LOCAL_CHARACTERS = "[a-zA-Z0-9_!#$%&'*+\\-/=?^`{|}~\\x{80}-\\x{10ffff}]+";
     private static final Pattern LOCAL = Pattern.compile(LOCAL_CHARACTERS + "(?:\\." + LOCAL_CHARACTERS + ")*");
@@ -68,7 +68,7 @@ public final class EmailNormalizer {
             return Optional.empty();
         }
         Matcher named = NAMED.matcher(input);
-        String address = SURROUNDING_SPACE.matcher(named.matches() ? named.group(1) : input).replaceAll("");
+        String address = UnicodeText.strip(named.matches() ? named.group(1) : input);
         int at = address.indexOf('@');
         if (at < 0) {
             return Optional.empty();

@@ -1,5 +1,6 @@
 package ai.deepi.auth.common.web;
 
+import ai.deepi.auth.common.text.UnicodeText;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validator;
@@ -92,7 +93,7 @@ class ValidationErrors {
             return new Error("string_type", loc, "Input should be a valid string");
         }
         String value = node.stringValue();
-        if (StrictStringDeserializer.hasLoneSurrogate(value)) {
+        if (UnicodeText.hasLoneSurrogate(value)) {
             return new Error("string_unicode", loc,
                     "Input should be a valid string, unable to parse raw data as a unicode string");
         }

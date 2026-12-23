@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.concurrent.locks.LockSupport;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.mockito.Mockito;
@@ -160,6 +161,9 @@ public abstract class IntegrationTest {
             env.putAll(overrides(context));
             new SettingsInitializer(AuthSettings.from(env)).initialize(context);
             TestPropertyValues.of("auth.breached-password-url=" + TestServices.BREACHED_PASSWORDS.url() + "/range/")
+                    .and(Stream.of("naver", "kakao", "google", "github").flatMap(name -> Stream.of("token", "user")
+                            .map(api -> "auth.providers.%s.%s-url=%s/%s/%s".formatted(
+                                    name, api, TestServices.PROVIDERS.url(), name, api))))
                     .applyTo(context);
         }
 

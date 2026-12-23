@@ -31,4 +31,12 @@ class OAuthState {
     private boolean used;
 
     protected OAuthState() {}
+
+    OAuthState(String stateHash, String browserHash, String codeVerifier, String provider, Instant expiresAt) {
+        this.stateHash = stateHash;
+        this.browserHash = browserHash;
+        this.codeVerifier = codeVerifier;
+        this.provider = provider;
+        this.expiresAt = expiresAt;
+    }
 }

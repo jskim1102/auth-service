@@ -22,6 +22,7 @@ import org.springframework.test.context.TestPropertySource;
     "env.FORWARDED_ALLOW_IPS=127.0.0.1",
     "env.RATE_LIMIT_LOGIN=3/minute",
     "env.RATE_LIMIT_RESET=4/minute",
+    "env.RATE_LIMIT_OAUTH=3/minute",
     "env.RATE_LIMIT_MAIL_IP=6/hour",
     "env.RATE_LIMIT_MAIL_ADDRESS=2/30minute",
 })
@@ -145,6 +146,28 @@ class RateLimitApiTest extends IntegrationTest {
 
         assertThat(post(ip, FIND, "{}").status()).isEqualTo(429);
         assertThat(post(ip, FIND, "{").status()).isEqualTo(422);
+    }
+
+    @Test
+    void SNS_시작_한도는_제공자를_합하여_집계하고_미지원_제공자보다_먼저_거부() {
+        assertThat(authorize(ip, "google?reprompt=maybe").status()).isEqualTo(422);
+        assertThat(authorize(ip, "google").status()).isEqualTo(302);
+        assertThat(authorize(ip, "kakao").status()).isEqualTo(302);
+        assertThat(authorize(ip, "facebook").status()).isEqualTo(404);
+
+        for (String provider : List.of("naver", "github", "facebook")) {
+            Response response = authorize(ip, provider);
+            assertThat(response.status()).as(provider).isEqualTo(429);
+            assertThat(response.body()).isEqualTo(REJECTED);
+        }
+        assertThat(authorize(ip, "google?reprompt=maybe").status()).isEqualTo(422);
+        assertThat(authorize(newIp(), "naver").status()).isEqualTo(302);
+    }
+
+    private Response authorize(String ip, String provider) {
+        String[] parts = provider.split("\\?", 2);
+        return api.get("/auth/oauth/" + parts[0] + "/authorize" + (parts.length > 1 ? "?" + parts[1] : ""),
+                "X-Forwarded-For", ip);
     }
 
     private Response signup(String ip, String username, String email, String password) {

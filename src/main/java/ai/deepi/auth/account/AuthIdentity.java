@@ -5,6 +5,7 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import org.jspecify.annotations.Nullable;
 
 /** 계정에 연결된 로그인 수단. provider는 local, naver, kakao, google, github */
 @Entity
@@ -26,6 +27,10 @@ public class AuthIdentity {
 
     protected AuthIdentity() {}
 
+    public Integer getUserId() {
+        return userId;
+    }
+
     String getProvider() {
         return provider;
     }
@@ -36,6 +41,15 @@ public class AuthIdentity {
         identity.userId = userId;
         identity.provider = "local";
         identity.providerUid = email;
+        return identity;
+    }
+
+    public static AuthIdentity sns(int userId, String provider, String providerUid, @Nullable String email) {
+        AuthIdentity identity = new AuthIdentity();
+        identity.userId = userId;
+        identity.provider = provider;
+        identity.providerUid = providerUid;
+        identity.email = email;
         return identity;
     }
 }

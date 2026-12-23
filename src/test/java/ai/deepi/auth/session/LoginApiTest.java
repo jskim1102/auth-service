@@ -56,6 +56,16 @@ class LoginApiTest extends IntegrationTest {
     }
 
     @Test
+    void 이메일이_없는_계정은_아이디로_로그인() {
+        db.sql("UPDATE users SET email = NULL").update();
+
+        JsonNode claims = claims(login("sample", PASSWORD));
+
+        assertThat(claims.get("email").isNull()).isTrue();
+        assertThat(claims.get("email_verified").booleanValue()).isFalse();
+    }
+
+    @Test
     void refresh_token은_쿠키로만_전달하고_이전_버전의_쿠키를_삭제() {
         Response response = login("sample", PASSWORD);
 

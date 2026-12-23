@@ -12,6 +12,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -47,14 +48,16 @@ class TokenRefreshApiTest extends IntegrationTest {
         assertThat(api.post("/auth/token/refresh", Map.of("refresh_token", next)).status()).isEqualTo(200);
     }
 
-    @Test
-    void access_token에는_현재_계정_정보가_들어감() {
-        db.sql("UPDATE users SET email_verified_at = now(), email = 'changed@example.com'").update();
+    @ParameterizedTest
+    @CsvSource(quoteCharacter = '`', value = {"\"changed@example.com\", true", "\"changed@example.com\", false", "null, false"})
+    void access_token에는_현재_계정_정보가_들어감(String email, boolean verified) {
+        db.sql("UPDATE users SET email = ?, email_verified_at = CASE WHEN ? THEN now() END")
+                .params(email.equals("null") ? null : email.replace("\"", ""), verified).update();
 
         Response response = api.post("/auth/token/refresh", Map.of("refresh_token", token));
 
-        assertThat(TestKeys.decode(response.json().get("access_token").stringValue(), 1))
-                .contains("\"sub\":\"" + userId + "\"", "\"email\":\"changed@example.com\"", "\"email_verified\":true");
+        assertThat(TestKeys.decode(response.json().get("access_token").stringValue(), 1)).contains(
+                "\"sub\":\"" + userId + "\"", "\"email\":" + email, "\"email_verified\":" + verified);
     }
 
     @ParameterizedTest

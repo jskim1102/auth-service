@@ -22,9 +22,17 @@ public final class SecureTokens {
 
     // 원문이 충분히 긴 난수이므로 salt 없이 저장. 해시로 바로 조회해야 함
     public static String sha256Hex(String raw) {
+        return HexFormat.of().formatHex(sha256(raw));
+    }
+
+    /** PKCE의 S256 challenge */
+    public static String sha256Base64Url(String raw) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(sha256(raw));
+    }
+
+    private static byte[] sha256(String raw) {
         try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(digest);
+            return MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8));
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }

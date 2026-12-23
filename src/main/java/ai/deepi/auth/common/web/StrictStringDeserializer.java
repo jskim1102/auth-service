@@ -1,5 +1,6 @@
 package ai.deepi.auth.common.web;
 
+import ai.deepi.auth.common.text.UnicodeText;
 import org.springframework.boot.jackson.JacksonComponent;
 import tools.jackson.core.JsonParser;
 import tools.jackson.core.JsonToken;
@@ -16,13 +17,9 @@ class StrictStringDeserializer extends ValueDeserializer<String> {
             return context.reportInputMismatch(String.class, "not a string");
         }
         String value = parser.getString();
-        if (hasLoneSurrogate(value)) {
+        if (UnicodeText.hasLoneSurrogate(value)) {
             return context.reportInputMismatch(String.class, "lone surrogate");
         }
         return value;
-    }
-
-    static boolean hasLoneSurrogate(String value) {
-        return value.codePoints().anyMatch(c -> c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE);
     }
 }
