@@ -26,4 +26,10 @@ class PasswordReset {
     private boolean used;
 
     protected PasswordReset() {}
+
+    PasswordReset(String tokenHash, int userId, Instant expiresAt) {
+        this.tokenHash = tokenHash;
+        this.userId = userId;
+        this.expiresAt = expiresAt;
+    }
 }

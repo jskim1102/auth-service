@@ -66,6 +66,14 @@ public class RefreshTokenService {
         return token.revoked() && wasAlive ? token.userId() : null;
     }
 
+    /** 계정의 모든 세션 폐기. 호출자의 트랜잭션과 함께 커밋 */
+    public void revokeAll(int userId) {
+        // revokeChain과 같은 이유로 반복
+        do {
+            store.revokeActiveOf(userId);
+        } while (store.hasActiveOf(userId));
+    }
+
     private Rotation replace(RefreshTokenStore.Consumed token) {
         Instant sessionEndsAt = store.loginAt(token.chainId()).plus(SESSION_MAX_AGE);
         // DB now()는 트랜잭션 시작 시각이라 락을 기다리는 동안 만료된 토큰을 유효하다고 판정함

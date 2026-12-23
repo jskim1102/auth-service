@@ -138,12 +138,16 @@ public abstract class IntegrationTest {
 
     /** 현재 트랜잭션의 락을 다른 연결이 기다릴 때까지 대기 */
     protected void awaitBlockedConnection() {
-        Instant deadline = Instant.now().plusSeconds(5);
-        while (!db.sql("""
+        awaitTrue("락을 기다리는 연결", """
                 SELECT EXISTS (SELECT 1 FROM pg_locks
                                WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))
-                """).query(Boolean.class).single()) {
-            assertThat(Instant.now()).as("락을 기다리는 연결이 없음").isBefore(deadline);
+                """);
+    }
+
+    protected void awaitTrue(String description, String sql) {
+        Instant deadline = Instant.now().plusSeconds(5);
+        while (!db.sql(sql).query(Boolean.class).single()) {
+            assertThat(Instant.now()).as(description).isBefore(deadline);
             LockSupport.parkNanos(10_000_000);
         }
     }

@@ -43,6 +43,7 @@ class MailFailureApiTest extends IntegrationTest {
             /auth/signup,              `{"username":"new-user","email":"new@example.com","password":"S3cret-pass!"}`, 201, Verification
             /auth/email/verify/resend, `{"email":"owner@example.com"}`,                                              202, Verification
             /auth/username/find,       `{"email":"owner@example.com"}`,                                              202, Username
+            /auth/password/reset-request, `{"identifier":"delivery-test"}`,                                          202, Password reset
             """)
     void 발송을_기다리지_않고_응답하며_실패하면_종류만_기록(
             String path, String body, int status, String kind, CapturedOutput output) throws Exception {

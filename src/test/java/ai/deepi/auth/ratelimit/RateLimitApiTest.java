@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.context.TestPropertySource;
 
@@ -31,6 +32,7 @@ class RateLimitApiTest extends IntegrationTest {
     private static final String REJECTED = "{\"detail\":\"rate limit exceeded\"}";
     private static final String RESEND = "/auth/email/verify/resend";
     private static final String FIND = "/auth/username/find";
+    private static final String RESET = "/auth/password/reset-request";
 
     private final String ip = newIp();
 
@@ -57,25 +59,40 @@ class RateLimitApiTest extends IntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {RESEND, FIND})
+    @ValueSource(strings = {RESEND, FIND, RESET})
     void 같은_주소는_대소문자와_계정_유무에_관계없이_같은_횟수에서_거부(String path) {
         createAccount("owner", "owner@" + id(path) + ".com");
 
         for (String name : List.of("owner", "missing")) {
             String address = name + "@" + id(path) + ".com";
             assertThat(List.of(address, address.toUpperCase(), address).stream()
-                    .map(email -> post(newIp(), path, Map.of("email", email)).status()))
+                    .map(email -> requestMail(newIp(), path, email).status()))
                     .containsExactly(202, 202, 429);
         }
-        assertThat(post(newIp(), path, Map.of("email", "other@" + id(path) + ".com")).status()).isEqualTo(202);
+        assertThat(requestMail(newIp(), path, "other@" + id(path) + ".com").status()).isEqualTo(202);
     }
 
+    // 429로 응답하면 입력한 아이디와 이메일이 같은 계정임이 드러남
     @Test
-    void 기능별_IP_한도는_주소가_달라도_적용하고_기능마다_따로_집계() {
-        assertThat(IntStream.range(0, 5).mapToObj(i -> find(ip, "ip-" + i + "@a.com").status()))
+    void 재설정_메일의_수신_주소_한도를_넘으면_응답은_그대로이고_발송만_생략() {
+        createAccount("reset-user", "reset-user@e.com");
+        Response usual = requestMail(newIp(), RESET, "reset-user@e.com");
+        requestMail(newIp(), RESET, "reset-user@e.com");
+
+        Response limited = requestMail(newIp(), RESET, "reset-user");
+
+        assertThat(limited.status()).isEqualTo(202);
+        assertThat(limited.body()).isEqualTo(usual.body());
+        verify(mailer, times(2)).sendPasswordReset(any(), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({RESEND + "," + FIND, FIND + "," + RESET, RESET + "," + RESEND})
+    void 기능별_IP_한도는_주소가_달라도_적용하고_기능마다_따로_집계(String path, String other) {
+        assertThat(IntStream.range(0, 5).mapToObj(i -> requestMail(ip, path, "ip-" + i + id(path) + "@a.com").status()))
                 .containsExactly(202, 202, 202, 202, 429);
 
-        assertThat(post(ip, RESEND, Map.of("email", "ip@a.com")).status()).isEqualTo(202);
+        assertThat(requestMail(ip, other, "ip-" + id(path) + "@a.com").status()).isEqualTo(202);
     }
 
     @Test
@@ -104,12 +121,12 @@ class RateLimitApiTest extends IntegrationTest {
         post(ip, RESEND, Map.of("email", "a@d.com"));
         // 필드가 잘못된 요청과 본문이 없는 요청, JSON이 아닌 요청도 집계
         assertThat(post(ip, FIND, "{}").status()).isEqualTo(422);
-        assertThat(post(ip, FIND, "").status()).isEqualTo(422);
+        assertThat(post(ip, RESET, "").status()).isEqualTo(422);
         assertThat(post(ip, FIND, "null").status()).isEqualTo(422);
         assertThat(api.post(FIND, "x", "X-Forwarded-For", ip, "Content-Type", "text/plain").status()).isEqualTo(422);
 
         // 한도를 넘으면 필드 오류보다 먼저 거부
-        for (String path : List.of("/auth/signup", RESEND, FIND)) {
+        for (String path : List.of("/auth/signup", RESEND, FIND, RESET)) {
             Response response = post(ip, path, "{}");
             assertThat(response.status()).as(path).isEqualTo(429);
             assertThat(response.body()).isEqualTo(REJECTED);
@@ -134,8 +151,8 @@ class RateLimitApiTest extends IntegrationTest {
         return post(ip, "/auth/signup", Map.of("username", username, "email", email, "password", password));
     }
 
-    private Response find(String ip, String email) {
-        return post(ip, FIND, Map.of("email", email));
+    private Response requestMail(String ip, String path, String address) {
+        return post(ip, path, Map.of(path.equals(RESET) ? "identifier" : "email", address));
     }
 
     private Response post(String ip, String path, Object body) {

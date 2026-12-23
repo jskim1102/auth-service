@@ -53,4 +53,13 @@ class RefreshTokenStore {
         return db.sql("SELECT EXISTS (SELECT 1 FROM refresh_tokens WHERE chain_id = ? AND NOT revoked)")
                 .param(chainId).query(Boolean.class).single();
     }
+
+    void revokeActiveOf(int userId) {
+        db.sql("UPDATE refresh_tokens SET revoked = true WHERE user_id = ? AND NOT revoked").param(userId).update();
+    }
+
+    boolean hasActiveOf(int userId) {
+        return db.sql("SELECT EXISTS (SELECT 1 FROM refresh_tokens WHERE user_id = ? AND NOT revoked)")
+                .param(userId).query(Boolean.class).single();
+    }
 }
