@@ -30,4 +30,11 @@ class RefreshToken {
     private boolean revoked;
 
     protected RefreshToken() {}
+
+    RefreshToken(String tokenHash, int userId, UUID chainId, Instant expiresAt) {
+        this.tokenHash = tokenHash;
+        this.userId = userId;
+        this.chainId = chainId;
+        this.expiresAt = expiresAt;
+    }
 }

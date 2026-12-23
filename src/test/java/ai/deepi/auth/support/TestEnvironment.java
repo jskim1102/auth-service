@@ -14,7 +14,7 @@ public final class TestEnvironment {
                 "ALLOWED_REDIRECT_URIS", "http://localhost:5176/auth/callback",
                 "CORS_ORIGINS", "http://localhost:5176",
                 "SMTP_TLS_MODE", "none",
-                "JWT_PRIVATE_KEY_PATH", "keys/jwt_private.pem",
-                "JWT_PUBLIC_KEY_PATH", "keys/jwt_public.pem"));
+                "JWT_PRIVATE_KEY_PATH", TestKeys.PRIVATE_KEY.toString(),
+                "JWT_PUBLIC_KEY_PATH", TestKeys.PUBLIC_KEY.toString()));
     }
 }

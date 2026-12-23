@@ -34,7 +34,7 @@ class HealthApiTest extends IntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"/", "/nope", "/auth/health/", "/docs", "/redoc", "/openapi.json", "/error", "/auth//health"})
+    @ValueSource(strings = {"/", "/nope", "/auth/health/", "/docs", "/redoc", "/openapi.json", "/error"})
     void 없는_경로는_404(String path) {
         Response response = api.get(path);
 
@@ -60,5 +60,19 @@ class HealthApiTest extends IntegrationTest {
     void query에_특수_문자가_있어도_정상_처리() throws Exception {
         // HttpClient는 이 문자들을 거부하므로 소켓으로 직접 전송
         assertThat(RawHttp.send(api.port(), "GET /auth/health?a=|{}\"^`<>[]\\ HTTP/1.1")).startsWith("HTTP/1.1 200");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/auth//health", "/auth/./health", "/auth/x/../health", "/auth/health;a=1"})
+    void 비정규_경로는_Spring_Security가_400으로_거부(String path) {
+        Response response = api.get(path);
+
+        assertThat(response.status()).isEqualTo(400);
+        assertThat(response.body()).isEqualTo("{\"detail\":\"Bad Request\"}");
+    }
+
+    @Test
+    void 인코딩한_슬래시는_Tomcat이_400으로_거부() {
+        assertThat(api.get("/auth%2Fhealth").status()).isEqualTo(400);
     }
 }
