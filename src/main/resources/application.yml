@@ -22,6 +22,9 @@ spring:
   threads:
     virtual:
       enabled: true
+  lifecycle:
+    # 종료할 때 진행 중인 요청을 기다리는 시간. 메일 대기 3초와 합하여 Docker의 종료 제한 10초를 넘지 않아야 함
+    timeout-per-shutdown-phase: 3s
   web:
     resources:
       add-mappings: false

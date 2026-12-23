@@ -22,6 +22,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.support.BeanDefinitionRegistry;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.util.TestPropertyValues;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -160,6 +161,9 @@ public abstract class IntegrationTest {
             Map<String, String> env = TestEnvironment.variables(TestPostgres.databaseUrl(TestPostgres.createDatabase()));
             env.putAll(overrides(context));
             new SettingsInitializer(AuthSettings.from(env)).initialize(context);
+            // 정리 작업이 테스트의 데이터와 DB 연결 수에 영향을 주지 않도록 제외
+            context.addBeanFactoryPostProcessor(
+                    factory -> ((BeanDefinitionRegistry) factory).removeBeanDefinition("cleanupScheduler"));
             TestPropertyValues.of("auth.breached-password-url=" + TestServices.BREACHED_PASSWORDS.url() + "/range/")
                     .and(Stream.of("naver", "kakao", "google", "github").flatMap(name -> Stream.of("token", "user")
                             .map(api -> "auth.providers.%s.%s-url=%s/%s/%s".formatted(

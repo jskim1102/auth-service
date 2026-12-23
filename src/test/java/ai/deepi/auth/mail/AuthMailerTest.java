@@ -51,7 +51,7 @@ class AuthMailerTest {
         env.putAll(changes);
         env.values().removeIf(""::equals);
         AuthSettings settings = AuthSettings.from(env);
-        return new AuthMailer(settings);
+        return new AuthMailer(settings, new MailExecutor());
     }
 
     private MimeMessage receive(Map<String, String> changes, Consumer<AuthMailer> send) {
@@ -149,6 +149,17 @@ class AuthMailerTest {
             await(output, "Username email delivery failed (MessagingException)", 1);
             assertThat(smtp.lines()).noneMatch(line -> line.startsWith("MAIL FROM"));
         }
+    }
+
+    // 종료 대기를 넘긴 가입 요청이 계정을 저장한 뒤 500으로 끝나지 않아야 함
+    @Test
+    void 종료된_뒤의_발송은_예외_없이_기록만_남김(CapturedOutput output) {
+        MailExecutor executor = new MailExecutor();
+        executor.stop();
+
+        new AuthMailer(AuthSettings.from(TestEnvironment.variables()), executor).sendUsername(TO, "user");
+
+        assertThat(output).contains("Username email delivery failed (RejectedExecutionException)");
     }
 
     @Test

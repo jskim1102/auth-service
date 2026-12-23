@@ -4,8 +4,7 @@ import ai.deepi.auth.common.config.AuthSettings;
 import jakarta.mail.internet.AddressException;
 import jakarta.mail.internet.InternetAddress;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,10 +22,11 @@ public class AuthMailer {
     private final AuthSettings settings;
     private final JavaMailSender sender;
     private final JavaMailSender unicodeSender;
-    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final MailExecutor executor;
 
-    AuthMailer(AuthSettings settings) {
+    AuthMailer(AuthSettings settings, MailExecutor executor) {
         this.settings = settings;
+        this.executor = executor;
         this.sender = SmtpSender.create(settings.smtp(), false);
         this.unicodeSender = SmtpSender.create(settings.smtp(), true);
     }
@@ -70,15 +70,24 @@ public class AuthMailer {
     }
 
     private void submit(String kind, String to, String subject, Supplier<String> text) {
-        executor.execute(() -> {
-            try {
-                deliver(to, subject, text.get());
-            } catch (Exception e) {
-                // 예외 메시지에 수신자와 본문(토큰)이 들어 있을 수 있으므로 종류만 기록
-                log.warn("{} email delivery failed ({})", kind,
-                        NestedExceptionUtils.getMostSpecificCause(e).getClass().getSimpleName());
-            }
-        });
+        try {
+            executor.execute(() -> {
+                try {
+                    deliver(to, subject, text.get());
+                } catch (Exception e) {
+                    logFailure(kind, e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // 종료 대기를 넘긴 요청. 계정은 이미 저장되었으므로 요청을 실패로 처리하지 않음
+            logFailure(kind, e);
+        }
+    }
+
+    // 예외 메시지에 수신자와 본문(토큰)이 들어 있을 수 있으므로 종류만 기록
+    private static void logFailure(String kind, Exception e) {
+        log.warn("{} email delivery failed ({})", kind,
+                NestedExceptionUtils.getMostSpecificCause(e).getClass().getSimpleName());
     }
 
     private void deliver(String to, String subject, String text) throws AddressException {
