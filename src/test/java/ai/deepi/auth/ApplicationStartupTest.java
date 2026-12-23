@@ -46,7 +46,7 @@ class ApplicationStartupTest extends IntegrationTest {
 
     @Test
     void 잘못된_환경변수로는_시작하지_않고_이름을_알림() throws Exception {
-        Map<String, String> env = TestEnvironment.variables("unused");
+        Map<String, String> env = TestEnvironment.variables();
         env.put("DATABASE_URL", "postgresql+asyncpg://u:db-secret@localhost:1/auth");
         env.put("FORWARDED_ALLOW_IPS", "*");
         env.put("RATE_LIMIT_MAIL_IP", "abc");

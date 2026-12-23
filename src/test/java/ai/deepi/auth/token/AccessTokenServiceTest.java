@@ -25,7 +25,7 @@ class AccessTokenServiceTest {
     private final AccessTokenService tokens = withTtl("900");
 
     private AccessTokenService withTtl(String seconds) {
-        Map<String, String> env = TestEnvironment.variables("unused");
+        Map<String, String> env = TestEnvironment.variables();
         env.put("ACCESS_TTL", seconds);
         return new AccessTokenService(keys, AuthSettings.from(env), new JsonMapper());
     }

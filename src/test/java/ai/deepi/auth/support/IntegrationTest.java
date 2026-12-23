@@ -12,6 +12,7 @@ import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.util.TestPropertyValues;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.ApplicationContextInitializer;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -53,6 +54,12 @@ public abstract class IntegrationTest {
         return db.sql("INSERT INTO users (email) VALUES (?) RETURNING id").param(email).query(Integer.class).single();
     }
 
+    @BeforeEach
+    void resetServices() throws Exception {
+        TestServices.BREACHED_PASSWORDS.reply(request -> StubServer.Reply.of(200, ""));
+        TestServices.MAIL.purgeEmailFromAllMailboxes();
+    }
+
     /** 현재 트랜잭션의 락을 다른 연결이 기다릴 때까지 대기 */
     protected void awaitBlockedConnection() {
         Instant deadline = Instant.now().plusSeconds(5);
@@ -69,9 +76,11 @@ public abstract class IntegrationTest {
 
         @Override
         public void initialize(ConfigurableApplicationContext context) {
-            Map<String, String> env = TestEnvironment.variables(TestPostgres.createDatabase());
+            Map<String, String> env = TestEnvironment.variables(TestPostgres.databaseUrl(TestPostgres.createDatabase()));
             env.putAll(overrides(context));
             new SettingsInitializer(AuthSettings.from(env)).initialize(context);
+            TestPropertyValues.of("auth.breached-password-url=" + TestServices.BREACHED_PASSWORDS.url() + "/range/")
+                    .applyTo(context);
         }
 
         private static Map<String, String> overrides(ConfigurableApplicationContext context) {

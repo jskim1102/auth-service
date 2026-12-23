@@ -50,3 +50,7 @@ logging:
     org.springframework.web.servlet.PageNotFound: "OFF"
     # DB 오류 메시지를 ERROR로 기록함. 종류와 제약 이름은 ApiExceptionHandler가 기록
     org.hibernate.orm.jdbc.error: "OFF"
+
+auth:
+  # 테스트에서 대역 서버로 바꾸는 외부 주소
+  breached-password-url: https://api.pwnedpasswords.com/range/
