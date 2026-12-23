@@ -28,7 +28,7 @@ docker compose up -d
 * 다른 웹 서비스에서 HTTP로 호출할 수 있는 독립 인증 서비스
 * 아이디·이메일 로그인, 이메일 인증, 아이디 찾기, 비밀번호 재설정 지원
 * 네이버·카카오·구글·깃허브 로그인과 RS256 토큰의 공개 키(JWKS) 검증 지원
-* Compose로 인증 API, React 데모 화면, 전용 PostgreSQL 실행
+* Compose로 인증 API(Java 25, Spring Boot), React 데모 화면, 전용 PostgreSQL 실행
 
 # 환경변수 (.env)
 
@@ -38,7 +38,7 @@ docker compose up -d
 | `BACKEND_PORT` | 자동 | API·JWKS 직접 접속 포트 |
 | `POSTGRES_USER` · `POSTGRES_DB` | 자동 | DB 사용자·DB 이름 |
 | `POSTGRES_PASSWORD` | 직접 입력 | 새 DB의 비밀번호 |
-| `DATABASE_URL` | 선택 | docker 없이 직접 실행할 때의 DB 접속 주소 (docker 는 자동 생성) |
+| `DATABASE_URL` | 선택 | docker 없이 직접 실행할 때의 DB 접속 주소, `postgresql+asyncpg://` 형식 (docker 는 자동 생성) |
 | `JWT_ALGORITHM` | 자동 | 서명 방식 RS256 |
 | `JWT_PRIVATE_KEY_PATH` · `JWT_PUBLIC_KEY_PATH` | 자동 | 서명 키·공개 키 파일 경로 |
 | `ACCESS_TTL` | 자동 | 접근 토큰 유효 시간(초), 최대 900 |
@@ -61,21 +61,21 @@ docker compose up -d
 | `RATE_LIMIT_MAIL_ADDRESS` | 자동 | 같은 주소로 보내는 메일의 한도, 기능마다 따로 집계 |
 | `RATE_LIMIT_MAIL_IP` | 자동 | IP별 메일 발송 요청 한도, 가입 포함 네 기능을 합쳐 집계 |
 | `RATE_LIMIT_OAUTH` | 자동 | IP별 SNS 로그인 시작 한도 |
-| `TEST_DATABASE_URL` | 선택 | 개발 PC의 pytest 전용 DB 주소 |
+| `JDK_JAVA_OPTIONS` | 선택 | JVM 옵션, 기본값 `-Xmx512m -XX:+UseG1GC`. 입력하면 기본값 전체를 대체 |
 
 * 자동 = `.env.example` 값 그대로
 * 외부 배포 시 네 주소 모두 브라우저에서 접속할 실제 HTTPS 주소로 변경
 * `ALLOWED_REDIRECT_URIS`에 로그인 완료 화면 `<OAUTH_REDIRECT_BASE>/auth/callback` 등록
 * `CORS_ORIGINS`에는 경로 없이 스킴·호스트·포트만 입력하고, 여러 출처는 쉼표로 구분
 * 가입 인증 · 비밀번호 재설정 · 아이디 찾기 메일은 SMTP 로 실제 메일함에 발송 — SMTP 미입력 시 메일 미발송
-* 메일은 응답을 보낸 뒤 발송하므로 실패해도 화면에는 나타나지 않음 — auth 컨테이너 로그의 `email delivery failed`로 확인
+* 메일은 응답과 별도로 발송하므로 실패해도 화면에는 나타나지 않음 — auth 컨테이너 로그의 `email delivery failed`로 확인
 * **v1.3.0에서 올릴 때는 배포 전에 `.env`에 `SMTP_TLS_MODE` 추가 필수** — 없으면 서비스가 시작되지 않음. `SMTP_STARTTLS=true`였으면 `starttls` 입력
 * 기존 `SMTP_STARTTLS`는 더 이상 쓰지 않지만 배포가 안정될 때까지 남겨 둠 — v1.3.0으로 되돌렸을 때 이 값이 없으면 메일이 암호화 없이 전송됨
 * Gmail 은 2단계 인증 뒤 만든 앱 비밀번호(16자리)를 `SMTP_PASSWORD` 에 입력
 * HTTPS에서는 `COOKIE_SECURE=true` 유지
 * 요청 한도는 `횟수/기간` 형식(예: `20/hour`, `10/30minute`)이며, 변수를 빼면 `.env.example`의 값을 쓰고 빈 값이나 잘못된 형식이면 시작 오류
 * 같은 계정의 재설정을 이메일과 아이디로 나눠 요청해 합계가 주소 한도를 넘으면, 429 대신 평소와 같이 응답하고 메일만 보내지 않음 — 이메일과 아이디가 같은 계정인지 드러나지 않게 하기 위함이며, "재설정 메일이 오지 않는다"는 문의의 원인일 수 있음
-* 그 밖에 한도를 넘은 요청은 429로 거부 — 횟수는 auth 프로세스의 메모리에 저장되므로 재시작하면 초기화되고, worker나 인스턴스를 늘리면 따로 집계됨
+* 그 밖에 한도를 넘은 요청은 429로 거부 — 횟수는 auth 프로세스의 메모리에 저장되므로 재시작하면 초기화되고, 인스턴스를 늘리면 따로 집계됨
 * `RATE_LIMIT_MAIL_IP`와 `RATE_LIMIT_OAUTH`는 `FORWARDED_ALLOW_IPS`를 입력했을 때만 적용 — 입력하지 않으면 모든 사용자가 IP 하나로 보여 서로의 요청을 막게 됨
 
 # 실제 접속 IP와 보안 로그
@@ -123,6 +123,66 @@ networks:
 * IP는 개인정보이므로 로그 보관 기간을 정해 운영
 * 컨테이너를 새로 만들면 이전 컨테이너의 로그는 삭제됨
 
+# v1.4.0(Python)에서 v2.0.0(Java)으로 전환
+
+* `.env`, 서명 키, DB 데이터를 그대로 사용 — 기존 계정, 로그인 상태, 발송한 메일의 링크가 모두 유지됨
+* DB에는 이력 테이블(`flyway_schema_history`) 하나만 추가되며 기존 테이블은 바뀌지 않음
+* **v1.3.0 이하에서는 v1.4.0을 먼저 실행해 DB 구조를 갱신해야 함** — v1.4.0 구조가 아니면 DB를 변경하지 않고 이유를 기록한 뒤 시작 중단
+* 메모리 약 1GB 필요 — 시작 직후 약 300MB, 로그인이 몰리면 약 800MB까지 사용
+* 다른 서비스의 compose로 실행하면 그 폴더에서 `auth`가 있는 파일을 `docker compose -f <파일>`로 지정하고, 이미지 이름은 `docker compose -f <파일> images auth`로 확인
+
+전환 전 확인
+
+* `docker compose exec -e TEST_DATABASE_URL= auth alembic current`의 결과가 `d5a83f6c17e4 (head)`인지 확인
+* PostgreSQL 16에서 시험함 — 다른 버전이면 같은 버전의 DB에서 먼저 시험
+* 서명 키는 암호 없는 PEM이어야 함 — v1.4.0에서 사용하던 키면 충족
+* `DATABASE_URL`의 계정에 테이블 생성 권한 필요 — v1.4.0까지 사용한 계정을 그대로 쓰면 충족
+
+1단계: DB 백업과 현재 이미지 보존, 저장소를 갱신하기 전에 실행
+
+```bash
+(umask 077; set -C; docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' > ~/auth-backup.sql) \
+  && grep -x -- "-- PostgreSQL database dump complete" ~/auth-backup.sql \
+  && docker tag auth-service-auth auth-service:v1.4.0 && echo "1단계 완료"
+```
+
+* **`1단계 완료`가 출력되지 않으면 2단계로 진행하지 않음**
+* 백업에는 이메일과 비밀번호 해시가 있으므로 저장소 밖에 본인만 읽을 수 있게 저장, 같은 이름의 파일이 있으면 덮어쓰지 않고 중단
+* 실패한 백업이 남긴 `~/auth-backup.sql`은 삭제한 뒤 1단계를 다시 실행
+* compose에 `postgres` 서비스가 없으면(외부 DB) `docker compose exec`부터 `>` 앞까지를 `docker exec <DB 컨테이너> pg_dump -U <사용자> <DB 이름>`으로 변경
+
+2단계: 저장소 갱신, 빌드, 교체 — 중단 시간은 교체 후 수 초
+
+```bash
+git pull && docker compose build auth && docker compose up -d auth \
+  && (for i in $(seq 60); do curl -fsS --max-time 5 "http://$(docker compose port auth 8000)/.well-known/jwks.json" && exit; sleep 1; done; exit 1) \
+  && docker compose exec -e JDK_JAVA_OPTIONS= auth java -version \
+  && docker compose exec frontend nginx -s reload && echo "2단계 완료"
+```
+
+* 다른 서비스의 compose로 실행하면 `git pull`은 그 서비스가 아니라 이 저장소에서 실행: `git -C <auth-service 폴더> pull`
+* `auth`와 `frontend`가 서로 다른 compose 파일에 있으면 nginx 명령은 `frontend`가 있는 파일로 실행
+* `java -version`은 이전 Python 이미지가 그대로 실행되지 않았는지 확인하는 용도, 실패하면 저장소가 v2.0.0으로 갱신되었는지 확인
+* auth 컨테이너의 IP가 바뀔 수 있으므로 앞단 nginx의 설정을 다시 읽음
+* 공개키는 다른 서비스가 몇 분 동안 보관하므로 화면이 아니라 위와 같이 auth에서 직접 확인
+* 이어서 로그인, 토큰 갱신, 메일 수신을 실제 화면에서 확인
+* `2단계 완료`가 출력되지 않으면 `docker compose logs auth`에서 이유를 확인하고 아래 절차로 복귀
+
+v1.4.0으로 복귀, DB 변경이나 복원 불필요
+
+```bash
+docker tag auth-service:v1.4.0 auth-service-auth
+docker compose up -d --no-build auth
+docker compose exec frontend nginx -s reload
+```
+
+* 전환 후 가입한 계정과 변경한 비밀번호도 v1.4.0에서 그대로 사용 가능
+
+# 개발
+
+* 테스트: `./gradlew test` — JDK 25와 실행 중인 Docker 필요 (PostgreSQL 컨테이너를 자동으로 실행)
+* docker 없이 실행: `.env`에 `DATABASE_URL`을 입력하고 `frontend`에서 `npm ci`를 실행한 뒤 `./dev.sh up`, 종료는 `./dev.sh down` — JDK 25, Node.js, Python 3 필요
+
 # 포트 · 방화벽
 
 | 서비스 | 포트 변수 | 기본 TCP 포트 | 외부 개방 |
@@ -167,17 +227,9 @@ sudo ufw allow 5176/tcp
 * 네이버가 제공하는 이메일은 사용자가 수정할 수 있는 연락처이므로 계정 합치기에서 제외하고 네이버 계정 번호로만 로그인
 * 깃허브는 깃허브가 인증한 기본 이메일만 계정 합치기에 사용하며, `GITHUB_SCOPE`에서 `user:email`을 빼면 깃허브 계정 번호로만 로그인
 * 마지막 토큰 갱신 후 14일 또는 로그인 후 30일이 지나면 다시 로그인 필요
-* 인증 컨테이너가 시작될 때마다 DB 마이그레이션 자동 적용
-* 기존 데이터가 바뀌는 마이그레이션이 있으므로 새 버전으로 다시 빌드·실행하기 전에 DB 백업 필수
-* v1.3.0으로 되돌릴 때는 인증 서버를 멈추고 새 이미지로 아래 명령을 실행한 뒤 이전 버전으로 빌드·실행
-  * 실행하지 않으면 이전 버전이 새 마이그레이션을 찾지 못해 시작되지 않음
-  * 인증 서버를 멈추지 않고 실행하면 삭제된 컬럼을 계속 조회해 로그인·토큰 갱신·가입이 모두 실패함
-
-```bash
-docker compose stop auth
-docker compose run --rm -e TEST_DATABASE_URL= auth alembic downgrade f36c8d250b17
-```
-
+* 인증 컨테이너가 시작될 때마다 DB 구조를 확인하고, 빈 DB에는 테이블 자동 생성
 * 만료된 토큰과 가입 후 7일 동안 인증하지 않은 계정은 시작할 때와 하루에 한 번 DB에서 자동 삭제 — 계정 삭제는 인증해야 로그인할 수 있는 새 계정만 대상이며, 지워진 이메일과 아이디로 다시 가입 가능
 * `docker compose down -v` 실행 시 `postgres_data` 볼륨에 저장된 계정 DB까지 삭제
+* 비밀번호 계산은 4건씩 동시에 처리하고 나머지는 대기 — 로그인 20건이 동시에 들어오면 응답 시간 중앙값 약 0.5초, 95백분위 약 0.8초 (Apple Silicon의 컨테이너에서 측정)
+* 종료할 때 접수한 요청과 메일을 각각 최대 3초 기다림 — 종료 대기 시간을 10초보다 짧게 줄이면 메일이 발송되지 않을 수 있음
 * 재시작·업그레이드 시 기존 JWT 키를 유지하고 `.env`와 개인 키는 비공개로 보관

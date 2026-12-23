@@ -1,12 +1,6 @@
 # Secrets and local environment — never commit (RULES §3/§4.1, F12)
 .env
 
-# Python virtualenv + bytecode
-.venv/
-__pycache__/
-*.pyc
-.pytest_cache/
-
 # Gradle build output
 /.gradle/
 /build/

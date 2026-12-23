@@ -13,10 +13,11 @@
 # SERVICES: "이름|작업디렉토리|기동커맨드" 한 줄씩. 커맨드는 exec 로 끝나는
 # bash -c 문자열 — env 치환(DB/MTX 호스트 등 §5.5 미러링)은 커맨드 안에서.
 project_services() {
-  # native uvicorn 은 docker DNS(harness-shared-postgres)를 못 푼다 → 공유 pg 게시포트로 override.
+  # 호스트에서 실행하는 서버는 docker DNS(harness-shared-postgres)를 못 푼다 → 공유 pg 게시포트로 override.
   local db_native="${DATABASE_URL/@harness-shared-postgres:5432/@localhost:5435}"
   SERVICES=(
-    "auth|.|source .venv/bin/activate && export DATABASE_URL='${db_native}' FORWARDED_ALLOW_IPS='${FORWARDED_ALLOW_IPS:-}' && alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${BACKEND_PORT} --reload"
+    # 코드 변경은 down 후 up 으로 반영. JDK 25 필요
+    "auth|.|export DATABASE_URL='${db_native}' FORWARDED_ALLOW_IPS='${FORWARDED_ALLOW_IPS:-}' && ./gradlew --console=plain bootJar && exec java -Xmx512m -jar build/libs/auth-service.jar --server.port=${BACKEND_PORT}"
     "frontend|frontend|exec npm run dev -- --host 0.0.0.0 --port ${FRONTEND_PORT}"
   )
   PORTS=("${BACKEND_PORT}" "${FRONTEND_PORT}")
