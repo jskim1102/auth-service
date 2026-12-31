@@ -2,43 +2,31 @@
 
 ![auth-service 로그인 화면](docs/screenshot.png)
 
-# 설치 · 실행
+# 하누스에서 실행
 
-```bash
-git clone https://github.com/jskim1102/auth-service
-cd auth-service
-cp .env.example .env
-```
+대시보드에서 `auth-service`의 dev 서버를 시작하거나 모듈 폴더에서 `./dev.sh up`을 실행합니다. 중지할 때는 `./dev.sh down`을 사용합니다.
+Tailscale에 연결한 기기에서는 대시보드에 표시된 접속 URL을 엽니다.
 
-* `.env`의 `POSTGRES_PASSWORD`에 영문·숫자 비밀번호 입력 (DB 접속 주소는 compose 가 이 값으로 생성)
-* 아래 환경변수 표에 따라 접속 주소 네 곳과 사용할 SNS·메일 설정 입력
-* 로컬 HTTP 시험에서만 `COOKIE_SECURE=false`로 변경
-* 최초 설치 시 JWT 서명 키 한 쌍 생성 후 실행
-
-```bash
-mkdir -p keys && openssl genrsa -out keys/jwt_private.pem 2048
-openssl rsa -in keys/jwt_private.pem -pubout -out keys/jwt_public.pem
-docker compose up -d
-```
-
-접속 : `http://localhost:<FRONTEND_PORT>`
+* 이전한 `.env`와 `keys/`를 유지합니다. 키를 교체하면 기존 토큰 검증에 영향이 있습니다.
+* kim의 rootless Docker에서 공유 PostgreSQL과 `harness-shared-pg` 네트워크를 사용합니다. 개발 서버는 같은 DB의 루프백 포트로 연결합니다.
+* 일반 기동 시 마이그레이션과 만료 데이터 정리가 실행됩니다. 테스트는 별도의 임시 DB를 사용합니다.
+* SNS 제공자와 메일에 쓰는 HTTPS 주소는 브라우저의 Tailscale 접속 주소와 별도로 관리합니다.
 
 # 요약
 
 * 다른 웹 서비스에서 HTTP로 호출할 수 있는 독립 인증 서비스
 * 아이디·이메일 로그인, 이메일 인증, 아이디 찾기, 비밀번호 재설정 지원
 * 네이버·카카오·구글·깃허브 로그인과 RS256 토큰의 공개 키(JWKS) 검증 지원
-* Compose로 인증 API, React 데모 화면, 전용 PostgreSQL 실행
+* Compose는 인증 API와 React 데모 화면을 실행하며 외부 공유 PostgreSQL에 연결
 
 # 환경변수 (.env)
 
 | 변수 | 값 | 설명 |
 |---|---|---|
 | `FRONTEND_PORT` | 자동 | 브라우저 접속 포트 |
-| `BACKEND_PORT` | 자동 | API·JWKS 직접 접속 포트 |
-| `POSTGRES_USER` · `POSTGRES_DB` | 자동 | DB 사용자·DB 이름 |
-| `POSTGRES_PASSWORD` | 직접 입력 | 새 DB의 비밀번호 |
-| `DATABASE_URL` | 선택 | docker 없이 직접 실행할 때의 DB 접속 주소 (docker 는 자동 생성) |
+| `BACKEND_PORT` | 자동 | dev 서버의 로컬 API 포트 |
+| `DATABASE_URL` | 필수 | 공유 PostgreSQL의 인증 DB 주소 |
+| `HARNESS_PG_PORT` | 필수 | 개발 서버에서 사용하는 공유 DB 호스트 포트 |
 | `JWT_ALGORITHM` | 자동 | 서명 방식 RS256 |
 | `JWT_PRIVATE_KEY_PATH` · `JWT_PUBLIC_KEY_PATH` | 자동 | 서명 키·공개 키 파일 경로 |
 | `ACCESS_TTL` | 자동 | 접근 토큰 유효 시간(초), 최대 900 |
@@ -97,11 +85,11 @@ networks:
         - subnet: 172.30.99.0/24
 ```
 
-* 이미 실행 중이었으면 `docker compose down` 뒤 `docker compose up -d`로 네트워크를 다시 만들어야 적용됨 (`-v`를 붙이면 DB까지 삭제되므로 주의)
+* 이미 실행 중이었으면 `docker compose down` 뒤 `docker compose up -d`로 네트워크를 다시 만들어야 적용됨
 * 주소를 고정하지 않으면 컨테이너나 네트워크를 다시 만들 때 주소가 바뀔 수 있고, 바뀌면 모든 사용자가 nginx IP 하나로 집계되어 IP 한도를 함께 쓰게 됨
 * 네트워크 대역 전체를 입력하지 않음 — Docker는 IPv6 접속과 서버 안의 `localhost` 접속을 게이트웨이 주소(`172.30.99.1`)로 바꿔 전달하므로, 대역을 믿으면 그 접속자가 IP를 속여 한도를 피할 수 있음
 * IPv6로 직접 접속한 사용자는 모두 게이트웨이 주소 하나로 집계되어 IP 한도를 함께 씀 — 앞단에 프록시가 없으면 서버 도메인에 IPv6 주소(AAAA)를 등록하지 않음
-* 서버에 직접 설치한 프록시가 `localhost`로 연결하면 게이트웨이 주소로 보임 — 이 주소도 함께 입력하되, 먼저 `docker-compose.yml`의 두 포트를 서버 안에서만 접속할 수 있게 바꿈 (예: `"127.0.0.1:${FRONTEND_PORT}:80"`). 방화벽(ufw)만으로는 Docker가 공개한 포트의 IPv4 접속이 막히지 않음
+* 프런트엔드는 루프백에만 바인딩합니다. 프록시 주소는 실제로 확인한 경우에만 신뢰 목록에 추가합니다.
 * IP·CIDR 형식이 아닌 값과 `*`, `0.0.0.0/0`은 시작 오류 — 누구나 IP를 속일 수 있음
 * 앞단에 프록시가 더 있으면 각 프록시가 `X-Forwarded-For`를 이어서 전달해야 하며, 그 프록시의 주소도 함께 입력
 * 적용 후 `docker compose logs auth`에서 `login_failed`의 `ip`가 접속한 PC마다 다른지 확인
@@ -123,23 +111,16 @@ networks:
 * IP는 개인정보이므로 로그 보관 기간을 정해 운영
 * 컨테이너를 새로 만들면 이전 컨테이너의 로그는 삭제됨
 
-# 포트 · 방화벽
+# 접속 경로
 
-| 서비스 | 포트 변수 | 기본 TCP 포트 | 외부 개방 |
-|---|---|---|---|
-| 브라우저 화면 | `FRONTEND_PORT` | 5176 | 필요 |
-| 인증 API·JWKS | `BACKEND_PORT` | 8003 | 필요할 때만 |
-| PostgreSQL | — | 5432 (컨테이너 내부) | — |
+| 서비스 | 포트 | 접속 범위 |
+|---|---|---|
+| 화면, 인증 API, 공개 키 | `FRONTEND_PORT` | 빌드가 실행 중일 때 Tailscale로 접속 |
+| 개발용 API | `BACKEND_PORT` | 루프백 |
+| 공유 PostgreSQL | `HARNESS_PG_PORT` | 루프백. 컨테이너는 `harness-shared-postgres:5432` 사용 |
 
-* 브라우저는 프런트엔드 포트 하나로 접속하며 nginx가 `/auth/` 아래 API 요청을 인증 서비스로 전달
-* 다른 서비스가 API·JWKS를 직접 호출할 때만 백엔드 포트 개방
-* PostgreSQL 포트는 호스트에 미게시
-* 외부 HTTPS 접속은 TLS를 처리하는 리버스 프록시에서 프런트엔드 포트로 연결
-* Linux에서 프런트엔드 기본 포트로 직접 접속할 때의 ufw 예시
-
-```bash
-sudo ufw allow 5176/tcp
-```
+Vite와 nginx는 `/auth/` 및 `/.well-known/jwks.json`을 인증 서버로 전달합니다. `/auth/callback`은 브라우저의 콜백 화면을 엽니다.
+시스템 방화벽 변경이나 인터넷 공개가 필요하지 않습니다.
 
 # SNS 콘솔에 등록할 콜백 주소
 
@@ -179,5 +160,5 @@ docker compose run --rm -e TEST_DATABASE_URL= auth alembic downgrade f36c8d250b1
 ```
 
 * 만료된 토큰과 가입 후 7일 동안 인증하지 않은 계정은 시작할 때와 하루에 한 번 DB에서 자동 삭제 — 계정 삭제는 인증해야 로그인할 수 있는 새 계정만 대상이며, 지워진 이메일과 아이디로 다시 가입 가능
-* `docker compose down -v` 실행 시 `postgres_data` 볼륨에 저장된 계정 DB까지 삭제
+* 공유 DB의 수명은 이 모듈의 컨테이너와 별개입니다.
 * 재시작·업그레이드 시 기존 JWT 키를 유지하고 `.env`와 개인 키는 비공개로 보관

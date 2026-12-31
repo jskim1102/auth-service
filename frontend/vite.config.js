@@ -28,25 +28,41 @@ export default defineConfig(({ mode, command }) => {
     throw new Error('BACKEND_PORT is not set in .env — refusing to guess the dev proxy target.')
   }
   // 도메인 · 터널 주소로 들어오면 vite 가 Host 헤더를 막는다 — APP_BASE_URL 의 호스트를 허용 (RULES §5.3).
-  const appHost = env.APP_BASE_URL ? new URL(env.APP_BASE_URL).hostname : ''
+  const appUrl = env.APP_BASE_URL ? new URL(env.APP_BASE_URL) : null
   return {
-    plugins: [react()],
+    plugins: [
+      react(),
+      // 대시보드의 HTTP 링크로 열어도 OAuth 쿠키를 콜백과 같은 HTTPS 호스트에서 받는다.
+      isDev && env.COOKIE_SECURE === 'true' && appUrl?.protocol === 'https:' && {
+        name: 'auth-https',
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
+            if (req.method !== 'GET' || !req.headers.host?.endsWith(':' + port) ||
+                req.headers.host === appUrl.host || !req.url?.startsWith('/') ||
+                (req.url !== '/' && !req.headers.accept?.includes('text/html'))) return next()
+            res.writeHead(302, { Location: appUrl.origin + req.url, 'Cache-Control': 'no-store' })
+            res.end()
+          })
+        },
+      },
+    ],
     server: {
-      host: '0.0.0.0',
+      host: '127.0.0.1',
       port,
       strictPort: true, // 포트 점유 시 자동 +1 점프 금지 — 할당 포트 침범 방지 (RULES §4)
-      allowedHosts: appHost ? [appHost] : [],
+      allowedHosts: appUrl ? [appUrl.hostname] : [],
       proxy: isDev
         ? {
+            '/.well-known/jwks.json': 'http://127.0.0.1:' + backendPort,
             '^/auth/(?!callback(?:$|[/?])).*': {
-              target: `http://localhost:${backendPort}`,
+              target: `http://127.0.0.1:${backendPort}`,
               changeOrigin: true,
             },
           }
         : undefined,
     },
     preview: {
-      host: '0.0.0.0',
+      host: '127.0.0.1',
       port,
       strictPort: true,
     },

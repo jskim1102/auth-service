@@ -1,5 +1,5 @@
 # auth backend 이미지 — FastAPI 앱 + Alembic migration, 컨테이너 시작 때 migration 적용 후 uvicorn 실행
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
@@ -14,7 +14,7 @@ COPY app/ ./app/
 COPY alembic/ ./alembic/
 COPY alembic.ini ./
 
-# 컨테이너 안 uvicorn 포트 (밖으로는 compose의 BACKEND_PORT로 publish)
+# 컨테이너 안 uvicorn 포트 (Compose 네트워크에서만 접근)
 EXPOSE 8000
 
 # uvicorn은 이 값이 없으면 127.0.0.1에서 온 X-Forwarded-For를 믿음 → 빈 값 = 아무도 믿지 않음
